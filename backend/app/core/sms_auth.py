@@ -16,8 +16,8 @@ import hashlib
 import hmac
 import json
 import logging
-import random
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -311,7 +311,8 @@ def issue_code(phone: str) -> dict[str, Any]:
             remain = int(record["sent_at"] + resend - now)
             if remain > 0:
                 raise SmsError(f"发送过于频繁，请 {remain} 秒后重试")
-        code = f"{random.randint(0, 999999):06d}"
+        # 安全：用 secrets 模块生成密码学安全的验证码，避免 random 可被预测。
+        code = f"{secrets.randbelow(1000000):06d}"
         _codes[phone] = {
             "code": code,
             "sent_at": now,

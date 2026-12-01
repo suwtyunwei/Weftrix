@@ -57,10 +57,20 @@ async def lifespan(app: FastAPI):
     # 首次启动写入默认管理员 / 模型配置 / 多模式 Preset，保证平台开箱可用
     with SessionLocal() as db:
         if db.query(User).count() == 0:
+            import secrets as _secrets
             import uuid as _uuid
 
             salt = _uuid.uuid4().hex[:16]
-            password = os.environ.get("AIOPS_ADMIN_PASSWORD", "admin123")
+            # 安全默认：未设置 AIOPS_ADMIN_PASSWORD 时生成随机强密码并打印到日志，
+            # 不再使用弱默认值 admin123，避免未改密即暴露管理员账户。
+            password = os.environ.get("AIOPS_ADMIN_PASSWORD")
+            if not password:
+                password = _secrets.token_urlsafe(18)
+                print(
+                    f"[startup] 已生成随机管理员密码：{password}（请立即登录后修改或通过 "
+                    "AIOPS_ADMIN_PASSWORD 环境变量固定）",
+                    flush=True,
+                )
             db.add(
                 User(
                     username=admin_username,
@@ -374,7 +384,9 @@ app.middleware("http")(audit_middleware)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # 开发期放开；生产由反向代理收敛
+    # 按配置收敛允许的前端源，不用通配：token 支持 ?token= query 传递，
+    # allow_origins=["*"] 会让任意站点携带凭据访问后端接口。
+    allow_origins=settings.allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )

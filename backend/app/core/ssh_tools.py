@@ -105,7 +105,9 @@ def _ssh_exec_sync(
 
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    # 安全：默认拒绝未知主机密钥，避免 MITM 攻击（不再静默接受新主机的密钥）。
+    # 首次连接目标主机时，请先手动登录一次以将主机密钥写入 known_hosts。
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
     started = time.monotonic()
     try:
         client.connect(
@@ -172,6 +174,15 @@ async def execute_ssh_tool(
     except (TypeError, ValueError):
         timeout = _DEFAULT_TIMEOUT
 
-    return await asyncio.to_thread(
-        _ssh_exec_sync, host, username, password, port, command, timeout
-    )
+    try:
+        return await asyncio.to_thread(
+            _ssh_exec_sync, host, username, password, port, command, timeout
+        )
+    except Exception as exc:  # noqa: BLE001 - 统一转成可读错误，明确拒绝原因
+        # 安全：主机密钥校验失败（未知主机）必须明确报错，绝不静默接受。
+        if "host key" in str(exc).lower() or "StrictHostKeyChecking" in str(exc):
+            raise ValueError(
+                f"无法校验主机 {host} 的密钥（出于安全默认拒绝未知主机）。"
+                "请先以相同用户手动 SSH 登录该主机，将主机密钥加入 known_hosts 后重试。"
+            ) from exc
+        raise

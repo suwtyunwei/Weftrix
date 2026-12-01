@@ -28,7 +28,13 @@ class OidcError(Exception):
 
 
 def _secret() -> bytes:
-    return getattr(settings, "secret_key", "aiops-dev-secret-change-me").encode("utf-8")
+    # 安全：同 security.py，不硬编码可预测密钥；未配置时生成临时随机值兜底。
+    key = getattr(settings, "secret_key", "") or ""
+    if not key.strip():
+        import secrets
+
+        key = secrets.token_hex(32)
+    return key.encode("utf-8")
 
 
 def _sign(payload: str) -> str:

@@ -24,7 +24,14 @@ _bearer = HTTPBearer(auto_error=False)
 
 
 def _secret() -> bytes:
-    return getattr(settings, "secret_key", "aiops-dev-secret-change-me").encode("utf-8")
+    # 安全：不使用可预测的硬编码密钥；config 模块在未设置 AIOPS_SECRET_KEY 时
+    # 已生成随机密钥，此处直接取用（极端兜底也生成临时随机值，绝不回退到公开常量）。
+    key = getattr(settings, "secret_key", "") or ""
+    if not key.strip():
+        import secrets
+
+        key = secrets.token_hex(32)
+    return key.encode("utf-8")
 
 
 def hash_password(password: str, salt: str) -> str:

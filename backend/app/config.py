@@ -2,13 +2,28 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/ 目录
 BASE_DIR = Path(__file__).resolve().parent.parent
 # 项目根目录（aiops开源项目）
 PROJECT_ROOT = BASE_DIR.parent
+
+# CORS 默认允许的本地开发源：后端直接监听 127.0.0.1 时前端的常见地址。
+# 生产部署请通过 AIOPS_ALLOWED_ORIGINS 显式配置实际前端域名（逗号分隔），
+# 不要使用 "*"：token 支持 ?token= query 传递（SSE/EventSource 需要），
+# 通配 origin 会让任意站点都能携带凭据访问后端接口。
+_DEFAULT_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
 
 
 class Settings(BaseSettings):
@@ -74,8 +89,24 @@ class Settings(BaseSettings):
     weaviate_timeout_s: float = 15.0
 
     # ---- 安全 ----
-    # 会话签名密钥：生产环境务必通过 AIOPS_SECRET_KEY 覆盖（部署脚本会自动生成）
-    secret_key: str = "aiops-dev-secret-change-me"
+    # 会话签名密钥：生产环境务必通过 AIOPS_SECRET_KEY 覆盖（部署脚本会自动生成）。
+    # 默认留空：不硬编码可预测值，未设置时在模块加载时生成随机密钥并告警（见下方）。
+    secret_key: str = ""
+
+    # CORS 允许的前端源列表（逗号分隔，支持 "*" 但不建议）：
+    # 默认仅本地开发源；生产部署请通过 AIOPS_ALLOWED_ORIGINS 配置实际前端域名。
+    # 不要默认 "*"：token 支持 ?token= query 传递（SSE/EventSource 需要），
+    # 通配 origin 会让任意站点携带凭据访问后端接口。
+    allowed_origins: list[str] = list(_DEFAULT_ALLOWED_ORIGINS)
+
+    @field_validator("allowed_origins", mode="before")
+    @classmethod
+    def _split_origins(cls, value: Any) -> Any:
+        """支持逗号分隔的 AIOPS_ALLOWED_ORIGINS，避免要求 JSON 数组写法。"""
+        if isinstance(value, str):
+            items = [part.strip() for part in value.split(",")]
+            return [item for item in items if item]
+        return value
 
     # ---- 定时任务 ----
     # 启用 DB 定时任务调度器：按周期 / 间隔 / 单次自动执行提示词
@@ -115,3 +146,15 @@ class Settings(BaseSettings):
 
 settings = Settings()
 settings.ensure_dirs()
+
+if not settings.secret_key.strip():
+    # 安全默认：未设置 AIOPS_SECRET_KEY 时生成一次性随机密钥并告警，
+    # 避免使用可预测的硬编码默认值（重启后旧 token 失效，需重新登录）。
+    import secrets as _secrets
+
+    settings.secret_key = _secrets.token_hex(32)
+    print(
+        "[security] WARN: 未设置 AIOPS_SECRET_KEY，已生成一次性随机会话签名密钥。"
+        "重启后所有会话令牌将失效，生产环境请在环境变量中显式配置。",
+        flush=True,
+    )
