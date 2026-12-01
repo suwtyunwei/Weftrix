@@ -53,9 +53,57 @@ ASK_USER_TOOL_SPEC: dict[str, Any] = {
 }
 
 # 匹配提示词中的工具调用指令: mcp__server__tool / plugin__key__tool {"arg": ...}
+# 工具名与参数之间用任意空白分隔；参数用非贪婪 ``{.*?}`` 匹配，避免 DOTALL 下
+# 贪婪匹配把第一个调用之后的正文（含后续工具调用）全部吞进参数。参数内可能含
+# 嵌套花括号，实际提取由 _extract_tool_args 做括号配平处理，正则只负责定位起点。
 _TOOL_CALL_RE = re.compile(
-    r"((?:mcp|plugin)__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+)(?:\s+(\{.*\}))?", re.DOTALL
+    r"((?:mcp|plugin)__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+)(?:\s*(\{))?", re.DOTALL
 )
+
+
+def _extract_tool_args(text: str, open_idx: int) -> str:
+    """从 ``open_idx`` 指向的 ``{`` 起做花括号配平，返回完整参数 JSON 字符串。
+
+    正则无法可靠处理含嵌套对象/数组的 JSON 参数，这里逐字符扫描并跟踪括号深度，
+    遇 ``}`` 使深度归零即截断；未闭合时返回到末尾的剩余文本（交由 json 解析报错）。
+    """
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx : i + 1]
+    return text[open_idx:]
+
+
+def parse_tool_call_text(text: str) -> list[tuple[str, str | None]]:
+    """从提示词文本中解析出全部工具调用，返回 ``[(工具全名, 参数JSON 或 None), ...]``。
+
+    逐个匹配工具名，命中 ``{`` 时按括号配平提取参数，保证同一提示词中出现多个
+    工具调用时不会被前一个的参数吞掉后续内容。
+    """
+    calls: list[tuple[str, str | None]] = []
+    for m in _TOOL_CALL_RE.finditer(text or ""):
+        if m.group(2) is None:
+            calls.append((m.group(1), None))
+        else:
+            calls.append((m.group(1), _extract_tool_args(text, m.start(2))))
+    return calls
 # OpenAI function calling 对工具名的约束
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # 一次对话中最多允许的「模型 → 工具 → 模型」往返轮数
@@ -272,7 +320,16 @@ class LocalHarnessRuntime:
         # 1) 工具调用桥：识别 mcp__ / plugin__ 指令并真实调用（Chat 模式禁用，保证只读）
         tool_results: list[str] = []
         chat_mode = (getattr(self.context, "mode", "agent") or "agent").lower() == "chat"
-        for full_name, raw_args in ([] if chat_mode else _TOOL_CALL_RE.findall(text or "")):
+        for full_name, raw_args in ([] if chat_mode else parse_tool_call_text(text or "")):
+            # 白名单校验：提示词里手写工具调用可绕过模型侧 tools 约束，
+            # 执行前必须确认该工具属于当前 Preset 允许的工具集，否则拒绝。
+            if not self._is_tool_allowed(full_name):
+                deny_msg = f"工具 {full_name} 不在当前 Preset 的工具白名单内，已拒绝执行。"
+                logger.warning("本地运行时拒绝越权工具调用: %s", full_name)
+                emit("tool/call", {"tool": full_name, "arguments": {}, "denied": True})
+                emit("tool/result", {"tool": full_name, "is_error": True, "content": deny_msg})
+                tool_results.append(f"[TOOL] {full_name} {deny_msg}")
+                continue
             try:
                 args = json.loads(raw_args) if raw_args else {}
             except json.JSONDecodeError:
@@ -443,6 +500,41 @@ class LocalHarnessRuntime:
             return f"{result[:_MAX_TOOL_RESULT_CHARS]}\n…（结果过长已截断，原文 {len(result)} 字符）"
         return result
 
+    def _is_tool_allowed(self, full_name: str) -> bool:
+        """校验工具是否在当前 Preset 允许的工具白名单内。
+
+        白名单由三部分构成：内置工具（builtin_tool_specs，为 None 时沿用全量内置 +
+        ask_user）、插件声明式工具（plugin_tools）、Preset 启用的 MCP 工具全名。
+        提示词中出现 ``mcp__``/``plugin__`` 指令即可绕过模型侧的 tools 约束调用任意
+        工具，因此在执行前必须按白名单校验，防止越权调用未启用的内置工具。
+        """
+        if full_name == "ask_user":
+            return True
+        # 内置工具（fs__ / office__ / ssh__ / shell__）
+        if resolve_tool(full_name) is not None:
+            if self.context.builtin_tool_specs is not None:
+                allowed = {
+                    spec["function"]["name"]
+                    for spec in self.context.builtin_tool_specs
+                    if isinstance(spec, dict) and "function" in spec
+                }
+                if full_name not in allowed:
+                    return False
+            return True
+        # 插件声明式工具
+        if full_name.startswith("plugin__"):
+            return full_name in {
+                spec["function"]["name"] for spec in self.context.plugin_tools
+            }
+        # MCP 工具：服务器在白名单内即视为允许（具体工具在 _call_tool 里校验存在性）
+        if full_name.startswith("mcp__"):
+            try:
+                server, _tool = _split_full_tool_name(full_name)
+            except ValueError:
+                return False
+            return server in self.context.mcp_server_names
+        return False
+
     async def _openai_tools(self) -> list[dict[str, Any]]:
         """注册表内置工具 + Preset 白名单内 MCP 工具 + 插件声明式工具，转成 OpenAI tools 参数。"""
         assembled = self.context.builtin_tool_specs
@@ -496,8 +588,18 @@ class LocalHarnessRuntime:
                 .limit(limit * 2)
                 .all()
             )
-        # 最新一条通常是本轮用户消息（已落库），拼历史时跳过，避免与当前提问重复
-        sample = rows[1:] if rows and rows[0].role == "user" else rows
+        # 跳过「当前这一条用户消息」：它是本轮刚落库、即将由调用方作为 user 消息
+        # 单独拼入，若再进历史会与当前提问重复。不能假设最新消息一定是用户消息——
+        # team 模式 skip_user_message=True 时，落库顺序可能把助手消息排在用户消息之后，
+        # 此时若按「最新一条是否 user」判断，会误把助手消息一并跳过。这里从最新的一端
+        # 起找到第一条 user 消息（即当前提问）排除，其余历史（含助手消息）全部保留。
+        sample: list[Any] = []
+        skip_user = True
+        for row in rows:
+            if skip_user and row.role == "user":
+                skip_user = False  # 排除当前这条用户消息，后续不再跳过
+                continue
+            sample.append(row)
         history: list[dict[str, str]] = []
         used = 0
         for row in sample:
