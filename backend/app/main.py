@@ -336,6 +336,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[startup] Cordis prompt 同步跳过: {e}")
 
+    # 启动 RunManager 后台清理循环：定期回收已结束且无订阅者的 run，防止内存无限增长
+    try:
+        from .core.run_manager import run_manager
+
+        run_manager.ensure_sweep()
+    except Exception as e:  # noqa: BLE001 - 清理循环启动失败不应阻断平台启动
+        print(f"[startup] RunManager 清理循环启动跳过: {e}")
+
     # MCP 子应用生命周期（启动内部会话管理器）+ 定时任务调度器
     async with mcp_app.lifespan(app):
         await scheduled_task_scheduler.start()

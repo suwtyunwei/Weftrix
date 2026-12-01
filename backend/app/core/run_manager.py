@@ -39,6 +39,14 @@ logger = logging.getLogger(__name__)
 
 TERMINAL_EVENTS = {"run/end", "error"}
 
+# 已完成 run 的保留期（秒）：终态后先保留 buffer 供迟到的 SSE 订阅者补齐
+# backlog，再由清理循环移除，避免 _runs 无限增长导致内存 OOM。
+RUN_RETENTION_SEC = 300.0
+# 后台清理循环的检查间隔（秒）
+_RUN_SWEEP_INTERVAL_SEC = 60.0
+# 后台清理任务的启动间隔下限，防止重复创建
+_SWEEP_TASK_MIN_INTERVAL_SEC = 1.0
+
 # 流式增量事件（逐 token 推送）逐条 commit 在 SQLite 上有明显写放大：
 # 长回答或多 Agent 并发的单次运行可达上万条。这里合并为批量提交，
 # 遇到非增量事件（tool/turn/status/run 结束）立即提交，保证可回放。
@@ -416,11 +424,62 @@ class RunState:
     persist_errors: int = 0
     # 已累积但尚未提交的流式增量事件数（合并提交降低 SQLite 写放大）
     pending_delta_events: int = 0
+    # 终态落定时间（epoch 秒）：done 置位时记录，供清理循环判断是否过保
+    finished_at: float | None = None
 
 
 class RunManager:
     def __init__(self) -> None:
         self._runs: dict[str, RunState] = {}
+        # 清理任务的启动时刻：避免重复创建清理任务
+        self._sweep_started_at: float = 0.0
+
+    def _ensure_sweep_task(self) -> None:
+        """在事件循环上启动一次性的 run 清理任务（幂等，循环内重复调用安全）。"""
+        now = time.monotonic()
+        # 清理任务本身每秒一轮，这里给一个下限，避免刚建完又建
+        if now - self._sweep_started_at < _SWEEP_TASK_MIN_INTERVAL_SEC:
+            return
+        self._sweep_started_at = now
+        asyncio.create_task(self._sweep_loop())
+
+    async def _sweep_loop(self) -> None:
+        """周期性清理已结束且无订阅者的 run，防止 _runs 无限增长。
+
+        _runs 只被事件循环线程访问，且清理的 dict 操作之间无 await，
+        天然线程安全，无需额外加锁。
+        """
+        while True:
+            try:
+                # 先睡再扫：避免启动瞬间的抖动
+                await asyncio.sleep(_RUN_SWEEP_INTERVAL_SEC)
+                self._sweep_once()
+            except asyncio.CancelledError:
+                # 进程退出等场景：正常终止，无需清理
+                break
+            except Exception:  # noqa: BLE001 - 清理失败不影响主流程
+                logger.exception("run 清理循环异常")
+
+    def _sweep_once(self) -> None:
+        """扫描一次，移除已过保留期且无订阅者的已结束 run。"""
+        now = time.time()
+        expired = [
+            run_id
+            for run_id, state in self._runs.items()
+            if state.done
+            and state.finished_at is not None
+            and now - state.finished_at >= RUN_RETENTION_SEC
+            and not state.subscribers
+        ]
+        for run_id in expired:
+            # 释放 buffer 与 subscribers 列表的引用，交给 GC 回收
+            self._runs.pop(run_id, None)
+        if expired:
+            logger.debug("已清理 %d 个过保的 run", len(expired))
+
+    def ensure_sweep(self) -> None:
+        """启动 run 清理任务（幂等）。供应用启动时调用。"""
+        self._ensure_sweep_task()
 
     # ---------------------------------------------------------- 生命周期
     async def start_run(
@@ -460,10 +519,18 @@ class RunManager:
         return state.result
 
     def subscribe(self, run_id: str) -> tuple[asyncio.Queue, list[dict[str, Any]], bool]:
-        """订阅运行事件；返回 (队列, 已缓冲事件, 是否已结束)。"""
-        state = self._runs[run_id]
+        """订阅运行事件；返回 (队列, 已缓冲事件, 是否已结束)。
+
+        run 已被清理（过保且无订阅者）时抛 KeyError，由调用方按 404 处理。
+        首次订阅时顺带拉起清理任务。
+        """
+        state = self._runs.get(run_id)
+        if state is None:
+            raise KeyError(run_id)
         queue: asyncio.Queue = asyncio.Queue()
         state.subscribers.append(queue)
+        # 订阅发生在事件循环线程，直接在此启动清理任务（幂等）
+        self._ensure_sweep_task()
         return queue, list(state.buffer), state.done
 
     def unsubscribe(self, run_id: str, queue: asyncio.Queue) -> None:
@@ -872,6 +939,8 @@ class RunManager:
                     db.rollback()
         finally:
             state.done = True
+            # 记录终态时刻，供清理循环判断保留期是否已过（防止内存中无限保留）
+            state.finished_at = time.time()
             if runtime is not None:
                 try:
                     await runtime.close()

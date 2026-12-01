@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import Request
 from starlette.responses import Response
 
-from .security import verify_token
+from .security import resolve_identity
 
 # 完全跳过的前缀：登录相关单独记录、审计页自身不记录、静态与探活不记录
 _SKIP_PREFIXES = (
@@ -236,8 +236,10 @@ async def audit_middleware(request: Request, call_next) -> Response:
     token = token or request.query_params.get("token", "")
     if not token:
         return await call_next(request)
+    # resolve_identity 同时支持登录会话令牌（base64.exp.sig）和个人访问令牌
+    # （wf_pat_*），覆盖 API token 请求，避免审计静默跳过
     try:
-        username = verify_token(token)
+        username, _scopes = resolve_identity(token)
     except Exception:  # noqa: BLE001 - 令牌无效时交由后续鉴权返回 401
         return await call_next(request)
 
