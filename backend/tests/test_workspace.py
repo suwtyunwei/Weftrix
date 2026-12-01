@@ -146,7 +146,12 @@ def test_bind_workspace_rejects_escape(client):
     assert resp.status_code == 403
 
 
-def test_browse_workspace_dirs(client, tmp_path):
+def test_browse_workspace_dirs(client, tmp_path, monkeypatch):
+    # 目录浏览限制在平台工作区内：临时把工作区指向 tmp_path，构造受控目录结构
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "workspace", tmp_path)
+
     sample = tmp_path / "browse-sample"
     (sample / "child").mkdir(parents=True)
 
@@ -158,7 +163,17 @@ def test_browse_workspace_dirs(client, tmp_path):
 
     overview = client.get("/api/workspace/dirs").json()
     assert overview["items"] == []
-    assert any(root["name"] == "用户目录" for root in overview["roots"])
+    # 只暴露平台工作区根目录，不再列出系统盘符 / 用户目录
+    assert overview["roots"] == [{"name": "平台工作区", "path": str(tmp_path.resolve())}]
+
+
+def test_browse_dirs_rejects_outside_workspace(client, tmp_path):
+    """工作区之外的目录（如系统盘根）不得被浏览，避免泄露服务器目录布局。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    # 平台工作区（conftest 的临时目录）不在 tmp_path/outside 之下，浏览应被拒绝
+    res = client.get("/api/workspace/dirs", params={"path": str(outside)})
+    assert res.status_code == 403
 
 
 def test_bind_absolute_workspace(client, tmp_path):

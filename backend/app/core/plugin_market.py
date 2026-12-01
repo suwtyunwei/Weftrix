@@ -30,6 +30,8 @@ MARKET_INDEX_URLS = (
 MARKET_INDEX_URL = MARKET_INDEX_URLS[0]
 _CACHE_TTL = 600.0
 _cache: dict[str, Any] = {"fetched_at": 0.0, "items": [], "categories": [], "source": ""}
+# market index 响应体大小上限（10MB）：远端 CDN 被篡改时可能返回超大响应耗尽内存
+_MARKET_INDEX_MAX_BYTES = 10 * 1024 * 1024
 
 # 市场插件通过 dsh CLI 安装到该 profile（dsh plugin --profile web add）
 _DSH_PROFILE = "web"
@@ -100,7 +102,19 @@ async def _fetch_market_index() -> tuple[dict[str, Any], str]:
             try:
                 response = await client.get(url)
                 response.raise_for_status()
-                return response.json(), url
+                # 先按 Content-Length 快速拦截，再按实际读取字节数兜底：
+                # 被篡改 / 恶意的 CDN 可能返回超大响应耗尽内存
+                declared = response.headers.get("content-length")
+                if declared is not None and int(declared) > _MARKET_INDEX_MAX_BYTES:
+                    raise ValueError(
+                        f"market index 响应过大（{declared} 字节，上限 {_MARKET_INDEX_MAX_BYTES}）"
+                    )
+                body = await response.aread()
+                if len(body) > _MARKET_INDEX_MAX_BYTES:
+                    raise ValueError(
+                        f"market index 响应过大（{len(body)} 字节，上限 {_MARKET_INDEX_MAX_BYTES}）"
+                    )
+                return json.loads(body.decode("utf-8")), url
             except Exception as exc:  # noqa: BLE001 - 逐个镜像降级
                 reason = str(exc) or type(exc).__name__
                 errors.append(f"{url.split('/')[2]}（{reason}）")

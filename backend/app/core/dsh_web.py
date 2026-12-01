@@ -24,8 +24,10 @@ from .plugin_market import enabled_bundles, installed_plugins
 
 _PROFILE = "web"
 _START_TIMEOUT = 90.0
-# dsh web 启动完成后会打印形如 http://127.0.0.1:3080/?token=xxxx 的访问地址
-_URL_RE = re.compile(r"http://(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})/?\?token=([A-Za-z0-9_-]+)")
+# dsh web 启动完成后会打印形如 http(s)://127.0.0.1:3080/?token=xxxx 的访问地址
+_URL_RE = re.compile(
+    r"https?://(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})/?\?token=([A-Za-z0-9_-]+)"
+)
 
 _state: dict[str, Any] = {
     "process": None,

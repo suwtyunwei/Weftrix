@@ -7,9 +7,7 @@
 """
 from __future__ import annotations
 
-import os
 import shutil
-import string
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -104,13 +102,6 @@ FS_TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
 ]
-
-
-def _safe_id(session_id: str) -> str:
-    safe = "".join(ch for ch in str(session_id or "") if ch.isalnum() or ch in "-_")
-    if not safe:
-        raise ValueError("非法会话 ID")
-    return safe
 
 
 def _bound_root(workspace_dir: str) -> Path:
@@ -373,28 +364,23 @@ def platform_root() -> Path:
 
 
 def _roots() -> list[dict[str, str]]:
-    """目录选择器的快捷入口：系统盘符 + 用户目录 + 平台工作区。"""
-    roots: list[dict[str, str]] = []
-    if os.name == "nt":
-        for letter in string.ascii_uppercase:
-            drive = f"{letter}:\\"
-            if os.path.exists(drive):
-                roots.append({"name": f"{letter}:", "path": drive})
-    else:
-        roots.append({"name": "/", "path": "/"})
-    roots.append({"name": "用户目录", "path": str(Path.home())})
-    roots.append({"name": "平台工作区", "path": str(settings.workspace)})
-    return roots
+    """目录选择器的快捷入口：只提供平台工作区根目录。
+
+    刻意不暴露系统盘符 / 用户目录：目录浏览只应发生在平台工作区内，
+    向任意有 workspace.read 权限的用户列出全盘根目录会泄露服务器目录布局。
+    """
+    return [{"name": "平台工作区", "path": str(platform_root())}]
 
 
 def browse_dirs(path: str | None = "") -> dict[str, Any]:
-    """浏览本机目录（供工作区文件夹选择器使用）。
+    """浏览平台工作区内的目录（供工作区文件夹选择器使用）。
 
-    - path 为空：返回快捷入口（盘符 / 用户目录 / 平台工作区）；
-    - path 为绝对路径：直接浏览该目录；
+    - path 为空：返回快捷入口（仅平台工作区根目录）；
+    - path 为绝对路径：必须位于平台工作区内，否则拒绝；
     - path 为相对路径：相对平台工作区根目录解析。
     """
     raw = str(path or "").strip()
+    base = platform_root()
     if not raw:
         return {"path": "", "parent": None, "roots": _roots(), "items": []}
 
@@ -402,10 +388,10 @@ def browse_dirs(path: str | None = "") -> dict[str, Any]:
     if candidate.is_absolute():
         target = candidate.resolve()
     else:
-        base = platform_root()
         target = (base / raw.replace("\\", "/").strip("/")).resolve()
-        if target != base and base not in target.parents:
-            raise PermissionError("目录超出平台工作区范围")
+    # 统一收敛：任何输入（含绝对路径）都必须落在平台工作区内，防止越界浏览
+    if target != base and base not in target.parents:
+        raise PermissionError("目录浏览仅限平台工作区范围")
 
     if not target.exists():
         raise FileNotFoundError(f"目录不存在：{raw}")
@@ -419,7 +405,8 @@ def browse_dirs(path: str | None = "") -> dict[str, Any]:
         items.append({"name": entry.name, "path": str(entry)})
         if len(items) >= _MAX_ENTRIES:
             break
-    parent = str(target.parent) if target.parent != target else None
+    # 到达工作区根目录时不再提供「上级目录」，避免暴露工作区之外的路径
+    parent = str(target.parent) if target != base else None
     return {
         "path": str(target),
         "parent": parent,
