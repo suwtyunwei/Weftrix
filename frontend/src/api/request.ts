@@ -27,6 +27,10 @@ request.interceptors.request.use((config) => {
 request.interceptors.response.use(
   (response) => response,
   (error) => {
+    // 主动取消（如取消一键生成）：静默结束，不弹出全局错误提示
+    if (axios.isCancel(error) || error.code === 'ERR_CANCELED') {
+      return Promise.reject(error)
+    }
     if (error.response?.status === 401) {
       localStorage.removeItem('aiops_token')
       if (location.pathname !== '/login') {

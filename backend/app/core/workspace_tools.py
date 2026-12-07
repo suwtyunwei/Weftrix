@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import string
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -174,9 +175,33 @@ def format_size(size: int) -> str:
 
 # ---------- 下载链接（公共，供所有文件产出工具复用） ----------
 
+# 对外智能体没有平台登录态，下载链接需要携带该智能体的凭证；
+# 由公开聊天入口写入当前上下文，工具生成链接时自动切换。
+_PUBLIC_DOWNLOAD: ContextVar[tuple[str, str] | None] = ContextVar(
+    "public_download", default=None
+)
+
+
+def set_public_download(agent_id: str, token: str) -> None:
+    _PUBLIC_DOWNLOAD.set((agent_id, token))
+
+
+def clear_public_download() -> None:
+    _PUBLIC_DOWNLOAD.set(None)
+
+
 def download_url(session_id: str, rel: str) -> str:
-    """生成工作区文件的 API 下载 URL。"""
-    return f"/api/workspace/sessions/{session_id}/download?path={rel}"
+    """生成工作区文件的 API 下载 URL（路径做 URL 编码，兼容中文/空格文件名）。"""
+    from urllib.parse import quote
+
+    public = _PUBLIC_DOWNLOAD.get()
+    if public:
+        agent_id, token = public
+        return (
+            f"/api/public/agents/{agent_id}/workspace/{session_id}/download"
+            f"?token={quote(token, safe='')}&path={quote(rel, safe='/')}"
+        )
+    return f"/api/workspace/sessions/{session_id}/download?path={quote(rel, safe='/')}"
 
 
 def download_hint(session_id: str, rel: str, size: int | None = None) -> str:

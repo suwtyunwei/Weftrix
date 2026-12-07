@@ -16,6 +16,7 @@ from ._platform_shared import (
 def _team_config_brief(config: Any, plugin_enabled: bool = True) -> dict[str, Any]:
     from ...agent_team import config_roles
 
+    roles = config_roles(config)
     return {
         "enabled": config.enabled,
         "plugin_enabled": plugin_enabled,
@@ -25,7 +26,24 @@ def _team_config_brief(config: Any, plugin_enabled: bool = True) -> dict[str, An
         "max_tasks": config.max_tasks,
         "planning_mode": config.planning_mode,
         "task_timeout_s": config.task_timeout_s,
-        "roles": [role["name"] for role in config_roles(config)],
+        "roles": [role["name"] for role in roles],
+        # 0.1.1：任务级智能路由、模型故障切换与成员独立模型/预设
+        "routing_strategy": getattr(config, "routing_strategy", "quality") or "quality",
+        "failover_enabled": bool(getattr(config, "failover_enabled", False)),
+        "failover_model_ids": list(getattr(config, "failover_model_ids", []) or []),
+        "failover_retries": int(getattr(config, "failover_retries", 1) or 0),
+        "failover_timeout_s": int(getattr(config, "failover_timeout_s", 0) or 0),
+        "member_model_config_id": getattr(config, "member_model_config_id", None),
+        "role_configs": [
+            {
+                "name": role["name"],
+                "role": role.get("role", ""),
+                "model_mode": role.get("model_mode", "inherit"),
+                "model_config_id": role.get("model_config_id"),
+                "preset_id": role.get("preset_id"),
+            }
+            for role in roles
+        ],
     }
 
 
@@ -35,7 +53,7 @@ def _team_config_brief(config: Any, plugin_enabled: bool = True) -> dict[str, An
     title="协作状态",
     plugin_key=PLUGIN_AGENT_TEAMS,
     metadata={
-        "description": "读取多 Agent 协作开关、团队运行统计与最近团队",
+        "description": "读取多 Agent 协作开关、团队运行统计与最近团队（含路由策略、模型故障切换、成员独立模型/预设）",
         "parameters": EMPTY_PARAMS,
     },
 )
@@ -120,13 +138,17 @@ def agent_teams_team_detail(args: dict[str, Any]) -> dict[str, Any]:
     title="协作规划预览",
     plugin_key=PLUGIN_AGENT_TEAMS,
     metadata={
-        "description": "按模板预览目标的任务拆解、负责人与依赖关系（不执行）",
+        "description": "按模板预览目标的任务拆解、负责人、依赖关系与成员预计模型（不执行）",
         "parameters": _params({"goal": {"type": "string", "description": "要拆解的团队目标"}}, ["goal"]),
     },
 )
 def agent_teams_plan(args: dict[str, Any]) -> dict[str, Any]:
     """按模板规划预览任务拆解（不执行、不落库）。"""
-    from ...agent_team import build_template_plan, get_agent_team_config
+    from ...agent_team import (
+        build_template_plan,
+        get_agent_team_config,
+        preview_member_model,
+    )
 
     goal = str(args.get("goal") or "").strip()
     if not goal:
@@ -134,18 +156,32 @@ def agent_teams_plan(args: dict[str, Any]) -> dict[str, Any]:
     with SessionLocal() as db:
         config = get_agent_team_config(db)
         plan = build_template_plan(config, goal, fast=config.planning_mode == "fast")
+        # 0.1.1：预览每个成员预计使用的模型、路由模式与绑定的 Agent 预设
+        members = []
+        for member in plan.members:
+            resolved = preview_member_model(db, config, member, goal)
+            members.append(
+                {
+                    "name": member.name,
+                    "role": member.role,
+                    "description": member.description,
+                    "model": resolved.get("model", ""),
+                    "model_name": resolved.get("model_name", ""),
+                    "model_mode": resolved.get("model_mode", "inherit"),
+                    "model_reason": resolved.get("model_reason", ""),
+                    "preset_id": member.preset_id,
+                }
+            )
     return {
         "team_name": plan.team_name,
-        "members": [
-            {"name": member.name, "role": member.role, "description": member.description}
-            for member in plan.members
-        ],
+        "members": members,
         "tasks": [
             {
                 "id": task.id,
                 "subject": task.subject,
                 "assignee": task.assignee,
                 "dependencies": list(task.dependencies),
+                "stage": task.stage,
             }
             for task in plan.tasks
         ],

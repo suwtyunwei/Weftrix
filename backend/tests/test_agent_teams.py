@@ -772,7 +772,6 @@ def test_max_parallel_limits_concurrency(monkeypatch):
             goal="目标",
             context=_context(),
             config=_team_config(max_parallel=1),
-            member_params=ModelParams(),
             session_id="sess",
             emit=lambda event_type, payload: None,
             snapshot=lambda: None,
@@ -967,11 +966,12 @@ def test_synthesize_fallback_resets_and_streams_summary(monkeypatch):
             id="t1", subject="分析", assignee="分析员", status="completed", result="发现磁盘告警"
         )
     ]
-    text, reasoning, finish = asyncio.run(
+    text, reasoning, finish, _captain_model = asyncio.run(
         team._synthesize(
             goal="目标",
             tasks=tasks,
             context=_context(),
+            config=_team_config(),
             session_id="sess",
             emit=lambda event_type, payload: events.append((event_type, payload)),
             timeout_s=60,
@@ -1495,3 +1495,60 @@ def test_run_team_gate_disabled_has_no_verdict(monkeypatch):
     assert all(task["stage"] == "work" for task in outcome.team_state["tasks"])
     assert outcome.team_state["verdict"] == ""
     assert outcome.team_state["gate_failures"] == []
+
+
+# ---------------------------------------------------------------- 角色绑定 Preset
+def test_role_preset_roundtrip_and_member_propagation(client):
+    """角色复用 Agent Preset：配置回显 / 未知 Preset 拒绝 / 旧角色兼容 / 成员携带。"""
+    resp = client.post(
+        "/api/presets",
+        json={"name": "团队角色预设", "system_prompt": "你是诊断专家。"},
+    )
+    assert resp.status_code == 201, resp.text
+    preset_id = resp.json()["id"]
+
+    saved = _set_config(
+        client,
+        roles=[
+            {"name": "诊断员", "role": "故障诊断", "description": "定位根因", "preset_id": preset_id},
+            {"name": "处置员", "role": "执行修复", "description": "执行变更"},
+        ],
+    )
+    assert saved["roles"][0]["preset_id"] == preset_id
+    assert saved["roles"][1]["preset_id"] is None
+    again = client.get("/api/agent-teams/config").json()
+    assert again["roles"][0]["preset_id"] == preset_id
+
+    # 未知 Preset 保存被拒绝
+    bad = _config_payload(
+        roles=[{"name": "诊断员", "preset_id": "not-exists"}, {"name": "处置员"}]
+    )
+    assert client.put("/api/agent-teams/config", json=bad).status_code == 400
+
+    # 0.1.0 旧角色（无 preset_id / model_mode）规范化保持兼容
+    normalized = team.normalize_roles([{"name": "旧角色", "role": "执行"}])
+    assert normalized[0]["preset_id"] is None
+    assert normalized[0]["model_mode"] == "inherit"
+
+    # 模板规划与模型规划装配成员时都携带 preset_id
+    cfg = team.AgentTeamConfig(
+        id="t",
+        roles=[{"name": "诊断员", "role": "诊断", "preset_id": preset_id}],
+        planning_mode="template",
+    )
+    plan = team.build_template_plan(cfg, "测试目标")
+    assert plan.members[0].preset_id == preset_id
+
+    cfg_model = team.AgentTeamConfig(
+        id="t2",
+        roles=[{"name": "诊断员", "role": "诊断", "preset_id": preset_id}],
+        planning_mode="model",
+        max_tasks=4,
+    )
+    members = [
+        team.TeamMember(name="诊断员", role="诊断"),
+    ]
+    model_mode, model_config_id, member_preset = team._role_binding(cfg_model, "诊断员")
+    assert member_preset == preset_id
+    assert model_mode == "inherit"
+    assert members  # 仅供可读性

@@ -6,12 +6,19 @@
           <h2 class="page-title">Agent 预设</h2>
           <p class="page-desc">预设系统提示词，聊天页选择后随会话下发给模型</p>
         </div>
-        <el-button type="primary" :icon="Plus" @click="openDialog()">新建 Preset</el-button>
+        <div class="header-actions">
+          <el-radio-group v-model="sourceFilter" size="small" class="source-filter">
+            <el-radio-button value="all">全部 {{ presets.length }}</el-radio-button>
+            <el-radio-button value="platform">自带 {{ platformCount }}</el-radio-button>
+            <el-radio-button value="studio">工坊生成 {{ studioCount }}</el-radio-button>
+          </el-radio-group>
+          <el-button type="primary" :icon="Plus" @click="openDialog()">新建 Preset</el-button>
+        </div>
       </div>
 
       <div v-loading="loading" class="preset-grid">
         <el-card
-          v-for="p in presets"
+          v-for="p in filteredPresets"
           :key="p.id"
           class="preset-card"
           :class="{ active: p.is_active }"
@@ -21,6 +28,9 @@
             <span class="preset-name" :title="p.name">{{ p.name }}</span>
             <div class="preset-tags">
               <el-tag size="small" effect="plain" :type="modeType(p.mode)">{{ modeLabel(p.mode) }}</el-tag>
+              <el-tag v-if="p.origin === 'studio'" size="small" type="warning" effect="light">
+                工坊生成
+              </el-tag>
               <el-tag v-if="p.is_active" size="small" type="success" effect="dark">默认</el-tag>
               <el-tag size="small" effect="plain" :type="p.mcp_server_ids?.length ? 'primary' : 'info'">
                 MCP {{ mcpLabel(p) }}
@@ -51,23 +61,38 @@
             <el-button size="small" link type="danger" @click="handleDelete(p.id)">删除</el-button>
           </div>
         </el-card>
-        <el-empty v-if="!presets.length && !loading" description="暂无 Preset" />
+        <el-empty v-if="!filteredPresets.length && !loading" :description="emptyText" />
       </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑 Preset' : '新建 Preset'" width="600px">
-      <el-form :model="form" label-width="100px">
-        <el-form-item label="名称" required>
-          <el-input v-model="form.name" placeholder="如 标准模式 / 数据分析助手" />
-        </el-form-item>
-        <el-form-item label="模式">
-          <el-select v-model="form.mode" style="width: 100%">
-            <el-option label="标准 (standard)" value="standard" />
-            <el-option label="运维" value="aiops" />
-            <el-option label="编程 (coding)" value="coding" />
-            <el-option label="创造 (creator)" value="creator" />
-            <el-option label="插件 (plugin)" value="plugin" />
-          </el-select>
+    <el-dialog
+      v-model="dialogVisible"
+      :title="editingId ? '编辑 Preset' : '新建 Preset'"
+      width="min(760px, 94vw)"
+      top="6vh"
+      class="preset-dialog"
+    >
+      <el-form :model="form" label-width="104px" class="preset-form">
+        <el-row :gutter="16">
+          <el-col :span="13">
+            <el-form-item label="名称" required>
+              <el-input v-model="form.name" placeholder="如 标准模式 / 数据分析助手" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="11">
+            <el-form-item label="模式">
+              <el-select v-model="form.mode" style="width: 100%">
+                <el-option label="标准 (standard)" value="standard" />
+                <el-option label="运维 (aiops)" value="aiops" />
+                <el-option label="编程 (coding)" value="coding" />
+                <el-option label="创造 (creator)" value="creator" />
+                <el-option label="插件 (plugin)" value="plugin" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="描述">
+          <el-input v-model="form.description" placeholder="简要说明适用场景" />
         </el-form-item>
         <el-form-item label="启用 MCP">
           <el-checkbox v-model="form.mcp_inherit" class="inherit-check">
@@ -92,9 +117,6 @@
           <div class="form-tip">
             仅选中服务器的工具会注入该 Preset 的对话；不选择则禁用 MCP
           </div>
-        </el-form-item>
-        <el-form-item label="描述">
-          <el-input v-model="form.description" placeholder="简要说明适用场景" />
         </el-form-item>
         <el-form-item label="启用插件">
           <el-checkbox v-model="form.plugin_inherit" class="inherit-check">
@@ -166,7 +188,7 @@
           <el-input
             v-model="form.system_prompt"
             type="textarea"
-            :rows="10"
+            :rows="8"
             placeholder="你是一名专业的智能助手，擅长……"
           />
         </el-form-item>
@@ -180,6 +202,16 @@
             }}
           </div>
         </el-form-item>
+        <el-form-item label="对话问题推荐">
+          <el-switch v-model="form.suggest_enabled" />
+          <div class="form-tip">
+            {{
+              form.kb_dataset_id
+                ? '启用后，使用该预设的会话会在输入框上方展示推荐问题；内容来源在「设置 → 智能体 → 问题推荐」中配置'
+                : '启用后，来源为「根据模型生成」时将基于对话上下文推荐问题（来源为「根据知识库生成」需绑定知识库）'
+            }}
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
@@ -190,7 +222,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
 import { activatePreset, createPreset, deletePreset, listPresets, updatePreset } from '@/api/presets'
@@ -200,7 +232,29 @@ import { listSkills } from '@/api/skills'
 import { listSavedKnowledgeBaseDatasets } from '@/api/knowledgeBase'
 import type { KnowledgeBaseDataset, McpServer, Plugin, Preset, Skill } from '@/types'
 
+type PresetSourceFilter = 'all' | 'platform' | 'studio'
+
 const presets = ref<Preset[]>([])
+// 来源筛选：自带（平台/手动）与智能体工坊自动生成分开查看
+const sourceFilter = ref<PresetSourceFilter>('all')
+const studioCount = computed(
+  () => presets.value.filter((item) => item.origin === 'studio').length
+)
+const platformCount = computed(() => presets.value.length - studioCount.value)
+const filteredPresets = computed(() => {
+  if (sourceFilter.value === 'studio') {
+    return presets.value.filter((item) => item.origin === 'studio')
+  }
+  if (sourceFilter.value === 'platform') {
+    return presets.value.filter((item) => item.origin !== 'studio')
+  }
+  return presets.value
+})
+const emptyText = computed(() => {
+  if (sourceFilter.value === 'studio') return '暂无工坊生成的预设'
+  if (sourceFilter.value === 'platform') return '暂无自带预设'
+  return '暂无 Preset'
+})
 const mcpServers = ref<McpServer[]>([])
 const plugins = ref<Plugin[]>([])
 const skills = ref<Skill[]>([])
@@ -224,7 +278,8 @@ const form = reactive({
   skill_ids: [] as string[],
   kb_dataset_id: null as string | null,
   kb_dataset_name: '',
-  citation_enabled: true
+  citation_enabled: true,
+  suggest_enabled: false
 })
 
 async function loadPresets() {
@@ -276,7 +331,8 @@ function openDialog(row?: Preset) {
     kb_dataset_id: row?.kb_dataset_id ?? null,
     kb_dataset_name: row?.kb_dataset_name ?? '',
     // 旧数据无该字段时按开启处理（与后端默认一致）
-    citation_enabled: row?.citation_enabled ?? true
+    citation_enabled: row?.citation_enabled ?? true,
+    suggest_enabled: row?.suggest_enabled ?? false
   })
   dialogVisible.value = true
   void loadKbDatasets()
@@ -387,10 +443,57 @@ onMounted(async () => {
 </script>
 
 <style scoped lang="scss">
+.header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.source-filter {
+  padding: 3px;
+  background: var(--app-surface-soft);
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+
+  :deep(.el-radio-button__inner) {
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--app-text-2);
+    background: transparent;
+    border: none;
+    border-radius: 7px !important;
+    box-shadow: none !important;
+    transition: color 0.18s ease, background 0.18s ease;
+  }
+
+  :deep(.el-radio-button__inner:hover) {
+    color: #2563eb;
+  }
+
+  :deep(.el-radio-button.is-active .el-radio-button__inner) {
+    color: #2563eb;
+    background: var(--app-surface);
+    box-shadow: 0 1px 4px rgb(15 23 42 / 10%) !important;
+  }
+}
+
 .preset-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 16px;
+}
+
+@media (max-width: 720px) {
+  .header-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .source-filter {
+    flex: 1 1 auto;
+  }
 }
 
 .preset-card {
@@ -461,12 +564,39 @@ onMounted(async () => {
 
 .form-tip {
   width: 100%;
+  margin-top: 3px;
   font-size: 12px;
-  color: #909399;
+  color: var(--app-text-3, #909399);
   line-height: 1.5;
 
   &--error {
     color: #e6a23c;
+  }
+}
+
+/* 编辑 Preset 对话框：留白与间距微调 */
+.preset-form {
+  padding-right: 4px;
+
+  :deep(.el-form-item) {
+    margin-bottom: 18px;
+  }
+
+  :deep(.el-form-item:has(.el-switch)) {
+    display: flex;
+    align-items: flex-start;
+
+    .el-form-item__content {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0 4px;
+      line-height: 32px;
+    }
+  }
+
+  :deep(.el-textarea__inner) {
+    line-height: 1.6;
   }
 }
 

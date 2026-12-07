@@ -418,6 +418,7 @@ onUnmounted(stopPolling)
   display: flex;
   flex-direction: column;
   gap: 14px;
+  padding: 18px 20px;
 }
 
 .du-head {

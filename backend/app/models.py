@@ -160,8 +160,16 @@ class Preset(Base):
     # 绑定的知识库（数据集）id / 名称；NULL 表示不绑定，kb_search 将拒绝检索
     kb_dataset_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     kb_dataset_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # 是否为该预设启用「对话问题推荐」（平台开关也需同时开启才生效）
+    suggest_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # 输出来源引用：绑定知识库时，回答是否要求模型标注来源并落库 kb_sources
     citation_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # 该智能体运行时使用的模型；NULL 表示跟随会话选择 / 平台默认模型
+    model_config_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 版本快照/灰度产生的内部预设：不在平台预设列表中展示
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 预设来源：default=平台/手动创建，studio=智能体工坊自动生成
+    origin: Mapped[str] = mapped_column(String(16), default="default", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
@@ -409,13 +417,25 @@ class AgentTeamConfig(Base):
     max_members: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
     max_parallel: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     max_tasks: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
-    # auto(模型优先) | model | template | fast(两步模板，跳过规划模型)
-    planning_mode: Mapped[str] = mapped_column(String(16), default="fast", nullable=False)
+    # auto(模型优先) | model | template | fast(两步模板，跳过规划模型)；新装默认自动协作
+    planning_mode: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
     task_timeout_s: Mapped[int] = mapped_column(Integer, default=300, nullable=False)
     # 质量门禁：开启后 3 人及以上团队按 分析→实现→验证→审查→集成 五阶段编排
     quality_gate: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    # 成员使用的模型配置；None 表示跟随会话模型
+    # 成员使用的模型配置；None 表示跟随会话模型（0.1.0 兼容字段，作为团队模型）
     member_model_config_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 任务级智能路由策略：quality（质量优先）/ speed（速度优先）/ cost（成本优先）
+    routing_strategy: Mapped[str] = mapped_column(
+        String(16), default="quality", nullable=False
+    )
+    # 模型故障切换：开启后主模型可恢复错误会按顺序切换备用模型
+    failover_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 备用模型配置 id 列表（有序，可跨 Provider）
+    failover_model_ids: Mapped[list] = mapped_column(JSON, default=list)
+    # 同一模型的可重试次数（仅针对超时/限流/5xx 等可恢复错误）
+    failover_retries: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # 单次调用的额外超时（秒）；0 表示沿用任务超时
+    failover_timeout_s: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     roles: Mapped[list] = mapped_column(JSON, default=list)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
@@ -517,9 +537,10 @@ class AgentTeamRun(Base):
 
 
 class MemorySetting(Base):
-    """记忆功能全局配置（单例行，id 固定 default）。默认关闭。
+    """平台级记忆运行策略（单例行，id 固定 default）。默认关闭。
 
-    enabled=False 时完全不注入、不自动提取，平台行为与无记忆版本一致。
+    该表只允许平台管理员通过 /api/memory/policy 修改；普通用户的个人偏好
+    存放在 memory_user_settings，避免普通用户通过全局接口影响其他账号。
     """
 
     __tablename__ = "memory_settings"
@@ -528,18 +549,49 @@ class MemorySetting(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # 是否允许从用户消息中自动提取偏好/事实（关闭后仅能手动添加）
     auto_capture: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    # 每轮对话最多注入的记忆条数（控制 prompt 体积）
+    # 兼容旧字段：默认注入条数上限；新逻辑由 max_recall/token_budget 控制
     inject_limit: Mapped[int] = mapped_column(Integer, default=12, nullable=False)
+    # rules=仅规则；hybrid=规则 + LLM 辅助（默认）
+    auto_extract_mode: Mapped[str] = mapped_column(
+        String(16), default="hybrid", nullable=False
+    )
+    # 是否允许后台自动整理（语义去重/合并）
+    auto_organize: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # never=全部直接生效；low_confidence=低可信/冲突进审核；all=全部待审核
+    review_policy: Mapped[str] = mapped_column(
+        String(16), default="low_confidence", nullable=False
+    )
+    review_threshold: Mapped[float] = mapped_column(Float, default=0.6, nullable=False)
+    # keyword / embedding / hybrid（默认 hybrid，失败自动降级关键词）
+    retrieval_mode: Mapped[str] = mapped_column(
+        String(16), default="hybrid", nullable=False
+    )
+    # 单轮记忆注入的 Token 预算与召回保护上限
+    token_budget: Mapped[int] = mapped_column(Integer, default=800, nullable=False)
+    max_recall: Mapped[int] = mapped_column(Integer, default=12, nullable=False)
+    score_threshold: Mapped[float] = mapped_column(Float, default=0.15, nullable=False)
+    # user=仅个人；agent=允许 Agent 专属记忆；team=允许团队共享记忆
+    permission_scope: Mapped[str] = mapped_column(
+        String(16), default="user", nullable=False
+    )
+    # 记忆有效期（天），0 表示不过期；到期自动归档
+    lifecycle_days: Mapped[int] = mapped_column(Integer, default=180, nullable=False)
+    # 可选：LLM 提取与向量化使用的模型配置 id（空=运行时模型/自动选择嵌入模型）
+    extraction_model_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    embedding_model_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
     )
 
 
 class MemoryItem(Base):
-    """长期记忆条目：按用户隔离。
+    """长期记忆条目：按用户隔离，支持四类记忆与生命周期。
 
-    category: preference(偏好) | fact(事实) | instruction(指令)
-    source:   manual(手动添加) | auto(对话自动提取)
+    memory_type: user(用户偏好) | episodic(情景) | semantic(知识) | procedural(技能)
+    category:    preference | fact | instruction（兼容旧分类）
+    source:      manual | auto | import
+    status:      pending(待审核) | active(生效) | archived(归档) | rejected(拒绝)
+    scope:       user(私有) | agent(Agent 专属) | team(团队共享)
     """
 
     __tablename__ = "memory_items"
@@ -552,9 +604,256 @@ class MemoryItem(Base):
     session_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 被注入 prompt 的次数，用于后续做记忆热度淘汰参考
     hits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # ---------------- Memory Center 扩展字段 ----------------
+    memory_type: Mapped[str] = mapped_column(
+        String(16), default="semantic", nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), default="active", nullable=False, index=True
+    )
+    scope: Mapped[str] = mapped_column(
+        String(16), default="user", nullable=False, index=True
+    )
+    agent_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    team_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    # 重要性 / 可信度 / 是否用户明确表达（0~1）
+    importance: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0.8, nullable=False)
+    explicit: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # 内容哈希（归一化后），用于数据库层精确去重
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 向量（JSON 数组文本）与生成该向量的模型名
+    embedding: Mapped[str | None] = mapped_column(Text, nullable=True)
+    embedding_model: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    # 生命周期
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # 冲突/合并/审核
+    conflict_with: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    merged_into: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    review_note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    # 溯源：产生该记忆的 run / message
+    source_ref: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
+class MemoryUserSetting(Base):
+    """用户个人记忆偏好：与平台策略叠加生效，普通用户只能修改自己的配置。"""
+
+    __tablename__ = "memory_user_settings"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    auto_capture: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # 个人可收敛平台预算，但不能超过平台策略（服务端取 min）
+    token_budget: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_recall: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
+class MemoryItemVersion(Base):
+    """记忆版本历史：编辑、合并、审核等变更前写入快照，支持追溯。"""
+
+    __tablename__ = "memory_item_versions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    item_id: Mapped[str] = mapped_column(String(32), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    change_type: Mapped[str] = mapped_column(String(16), default="edit", nullable=False)
+    snapshot: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    changed_by: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+
+
+class MemoryRetrievalLog(Base):
+    """检索调试日志：记录召回、评分、注入与未注入原因，供 Memory Center 展示。"""
+
+    __tablename__ = "memory_retrieval_logs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    session_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    query: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    token_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    injected_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    recall_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    skipped_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+
+
+class MemoryExtractionJob(Base):
+    """异步记忆提取任务：job_key 唯一，支持重启恢复与幂等。"""
+
+    __tablename__ = "memory_extraction_jobs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    job_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    session_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    model_config_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    agent_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 团队共享记忆归属：仅多 Agent 协作触发的消息才带 team_id
+    team_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", nullable=False, index=True
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
+class SuggestQuestionSetting(Base):
+    """对话问题推荐配置（单例行，id 固定 default）。
+
+    enabled 为平台级开关，默认关闭；batch_size 控制每批返回的推荐问题数量。
+    推荐问题基于会话绑定知识库的内容（问答对 / 文档标题 / 切片关键词）生成。
+    """
+
+    __tablename__ = "suggest_question_settings"
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True, default="default")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 推荐问题内容来源：kb=根据知识库内容规则生成；model=调用模型基于知识库生成
+    source: Mapped[str] = mapped_column(String(16), default="kb", nullable=False)
+    batch_size: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
+class AgentDeployment(Base):
+    """已发布智能体：把一个 Agent 预设包装成可对外调用的独立服务。
+
+    与 Preset 的关系是 1:1（一个预设可发布为一个对外智能体）。对外只暴露
+    ``agent_id`` 与两套受限凭证：
+
+    - ``api_key``：服务端 / 脚本调用凭证（wxk_ 前缀）；
+    - ``widget_token``：网页嵌入 Widget 专用凭证（wwd_ 前缀），仅能访问
+      本智能体的公开接口，不能访问平台管理 API。
+
+    ``appearance`` 保存悬浮助手的名称、头像、主色、欢迎语、尺寸与位置；
+    ``allowed_origins`` 为域名白名单，为空时不限制来源。
+    """
+
+    __tablename__ = "agent_deployments"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    # 对外智能体 ID（agent_xxxxxxxx），前端与第三方系统使用
+    agent_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    preset_id: Mapped[str] = mapped_column(ForeignKey("presets.id"), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    description: Mapped[str] = mapped_column(String(512), default="")
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    api_key: Mapped[str] = mapped_column(String(64), unique=True)
+    widget_token: Mapped[str] = mapped_column(String(64), unique=True)
+    # 悬浮助手外观：assistant_name/avatar/icon/theme_color/welcome/subtitle/position/width/height
+    appearance: Mapped[dict] = mapped_column(JSON, default=dict)
+    # 域名白名单（不含协议），为空表示不限制
+    allowed_origins: Mapped[list] = mapped_column(JSON, default=list)
+    # 限流：每个来源 IP 每分钟最大请求数；0 表示不限制
+    rate_limit_per_minute: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # 运行权限预设：readonly / workspace / full；对外智能体默认允许工作区写入
+    access_mode: Mapped[str] = mapped_column(
+        String(16), default="workspace", nullable=False
+    )
+    # 是否允许联网搜索 / 终端出网：智能体编辑中可单独开启，无需放开完全访问
+    web_search: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 当前线上版本 / 灰度版本与流量比例（0-100）
+    current_version_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    canary_version_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    canary_percent: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    call_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+
+class AgentCallLog(Base):
+    """智能体外部调用日志：用于「调用统计」按天聚合与最近调用记录。"""
+
+    __tablename__ = "agent_call_logs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    agent_id: Mapped[str] = mapped_column(String(32), index=True)
+    session_id: Mapped[str] = mapped_column(String(32), default="")
+    # api=服务端调用；widget=网页嵌入助手
+    channel: Mapped[str] = mapped_column(String(16), default="api")
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    # 本次调用消耗 token（来自运行时 turn/usage 汇总）
+    tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # 用户问题摘要（用于按天钻取审计）
+    question: Mapped[str] = mapped_column(String(500), default="")
+    # ok | error
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+
+
+class AgentFeedback(Base):
+    """外部对话满意度反馈：Widget 的点赞/点踩。
+
+    同一会话同一条消息只保留最后一次反馈，统计时按最新记录计算。
+    """
+
+    __tablename__ = "agent_feedback"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    agent_id: Mapped[str] = mapped_column(String(32), index=True)
+    session_id: Mapped[str] = mapped_column(String(32), default="")
+    message_id: Mapped[str] = mapped_column(String(64), default="")
+    # 1=点赞；-1=点踩
+    rating: Mapped[int] = mapped_column(Integer, default=1)
+    # 点踩原因（选填）
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+
+
+class AgentVersion(Base):
+    """智能体配置版本快照：支持回滚与灰度发布。
+
+    snapshot 保存发布时预设的完整配置；灰度时可物化为隐藏预设
+    （runtime_preset_id），新会话按比例路由到该预设。
+    """
+
+    __tablename__ = "agent_versions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    agent_id: Mapped[str] = mapped_column(String(32), index=True)
+    label: Mapped[str] = mapped_column(String(32), default="v1")
+    snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    runtime_preset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
     )
 
 

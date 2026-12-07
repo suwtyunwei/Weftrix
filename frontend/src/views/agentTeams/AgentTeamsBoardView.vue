@@ -17,13 +17,18 @@
       </div>
 
       <div class="header-actions">
-        <el-switch
-          v-model="autoRefresh"
-          size="small"
-          inline-prompt
-          active-text="自动"
-          inactive-text="手动"
-        />
+        <el-tooltip
+          content="开启后每 3 秒自动刷新看板的协作列表与执行状态；关闭后仅点击「刷新」时更新"
+          placement="top"
+        >
+          <el-switch
+            v-model="autoRefresh"
+            size="small"
+            inline-prompt
+            active-text="自动刷新"
+            inactive-text="手动刷新"
+          />
+        </el-tooltip>
         <el-button size="small" :icon="Refresh" :loading="refreshing" @click="refresh()">
           刷新
         </el-button>
@@ -217,11 +222,22 @@
                   <strong>{{ lane.member.name }}</strong>
                   <small>{{ lane.member.role || '团队成员' }}</small>
                   <small v-if="lane.member.model || lane.member.task_id" class="lane-extra">
-                    <span v-if="lane.member.model" class="lane-model" :title="lane.member.model">
-                      {{ lane.member.model }}
+                    <span
+                      v-if="lane.member.model"
+                      class="lane-model"
+                      :title="lane.member.model_reason || lane.member.model"
+                    >
+                      {{ modelModeText(lane.member.model_mode) }} · {{ lane.member.model }}
                     </span>
                     <span v-if="lane.member.task_id" class="lane-task">
                       当前 {{ lane.member.task_id }}
+                    </span>
+                    <span
+                      v-if="lane.member.failover && lane.member.failover.length"
+                      class="lane-failover"
+                      :title="failoverTooltip(lane.member)"
+                    >
+                      切换 {{ lane.member.failover.filter((item) => item.outcome === 'success').length }}
                     </span>
                   </small>
                 </div>
@@ -722,6 +738,25 @@ function stepStatus(key: string): 'done' | 'active' | 'pending' {
 
 function memberStatusText(status: AgentTeamMember['status']): string {
   return { idle: '待命', working: '执行中', completed: '已完成', error: '失败' }[status] || status
+}
+
+/** 成员模型来源：继承团队模型 / 独立指定 / 智能路由 */
+function modelModeText(mode?: string): string {
+  if (mode === 'explicit') return '独立'
+  if (mode === 'route') return '路由'
+  return '继承'
+}
+
+/** 把成员故障切换记录压成一句悬浮提示 */
+function failoverTooltip(member: AgentTeamMember): string {
+  const entries = member.failover || []
+  if (!entries.length) return ''
+  return entries
+    .map((item) => {
+      const state = item.outcome === 'success' ? '成功' : item.kind || '失败'
+      return `${item.label || item.model}: ${state}${item.reason ? `（${item.reason}）` : ''}`
+    })
+    .join('\n')
 }
 
 function taskStatusText(status: AgentTeamTaskStatus): string {
@@ -1338,6 +1373,15 @@ function formatDuration(ms: number | null | undefined): string {
     flex-shrink: 0;
     font-size: 10px;
     color: var(--app-text-3);
+  }
+
+  .lane-failover {
+    flex-shrink: 0;
+    padding: 0 5px;
+    font-size: 10px;
+    color: #b45309;
+    background: rgb(245 158 11 / 12%);
+    border-radius: 999px;
   }
 }
 

@@ -6,9 +6,9 @@
         <div class="hero-text">
           <div class="hero-title">
             <h3>记忆</h3>
-            <span class="status-chip" :class="config.enabled ? 'on' : 'off'">
+            <span class="status-chip" :class="prefs.enabled && policy.enabled ? 'on' : 'off'">
               <i class="status-dot" />
-              {{ config.enabled ? '已开启' : '已关闭' }}
+              {{ prefs.enabled ? (policy.enabled ? '已开启' : '个人已开 · 平台关闭') : '已关闭' }}
             </span>
           </div>
           <p>让 Agent 记住你的偏好与业务背景；默认关闭，开启后仅在相关对话中注入</p>
@@ -24,9 +24,10 @@
           <span>自动记录</span>
         </div>
         <div class="hero-stat">
-          <strong>{{ config.inject_limit }}</strong>
-          <span>注入上限</span>
+          <strong>{{ policy.token_budget }}</strong>
+          <span>Token 预算</span>
         </div>
+        <el-button class="refresh-btn" :icon="Collection" @click="openCenter">记忆中心</el-button>
         <el-button class="refresh-btn" :icon="Refresh" circle :loading="loading" @click="load" />
       </div>
     </header>
@@ -36,21 +37,21 @@
         <div class="panel-title">
           <span class="panel-icon soft"><el-icon><SetUp /></el-icon></span>
           <div class="panel-text">
-            <strong>记忆策略</strong>
-            <small>关闭时平台行为与无记忆版本完全一致</small>
+            <strong>我的记忆偏好</strong>
+            <small>个人开关；平台总策略关闭时仍不会生效</small>
           </div>
         </div>
-        <el-switch v-model="config.enabled" :loading="saving" @change="onToggleEnabled" />
+        <el-switch v-model="prefs.enabled" :loading="saving" @change="onToggleEnabled" />
       </div>
 
-      <div class="strategy-grid" :class="{ muted: !config.enabled }">
+      <div class="strategy-grid" :class="{ muted: !prefs.enabled }">
         <div class="strategy-card">
           <div class="strategy-top">
             <span class="strat-icon auto"><el-icon><MagicStick /></el-icon></span>
             <el-switch
-              v-model="config.auto_capture"
+              v-model="prefs.auto_capture"
               size="small"
-              :disabled="!config.enabled"
+              :disabled="!prefs.enabled"
               :loading="saving"
               @change="onToggleCapture"
             />
@@ -60,26 +61,144 @@
         </div>
         <div class="strategy-card">
           <div class="strategy-top">
-            <span class="strat-icon limit"><el-icon><Aim /></el-icon></span>
+            <span class="strat-icon limit"><el-icon><Coin /></el-icon></span>
             <el-input-number
-              v-model="config.inject_limit"
-              :min="1"
-              :max="50"
-              :disabled="!config.enabled"
+              v-model="prefs.token_budget"
+              :min="0"
+              :max="8000"
+              :step="100"
+              :disabled="!prefs.enabled"
               size="small"
               controls-position="right"
               class="limit-input"
-              @change="onLimitChange"
+              @change="onPrefsChange"
             />
           </div>
-          <strong>单轮注入上限</strong>
-          <small>每轮最多挑选多少条相关记忆进入提示词</small>
+          <strong>个人 Token 预算</strong>
+          <small>0 表示跟随平台；个人只能收敛、不能超过平台预算</small>
+        </div>
+        <div class="strategy-card">
+          <div class="strategy-top">
+            <span class="strat-icon limit"><el-icon><Aim /></el-icon></span>
+            <el-input-number
+              v-model="prefs.max_recall"
+              :min="0"
+              :max="50"
+              :disabled="!prefs.enabled"
+              size="small"
+              controls-position="right"
+              class="limit-input"
+              @change="onPrefsChange"
+            />
+          </div>
+          <strong>个人最大召回</strong>
+          <small>0 表示跟随平台；作为单轮召回条数的保护上限</small>
         </div>
       </div>
 
       <div class="panel-tip">
         <el-icon><InfoFilled /></el-icon>
         记忆仅对当前账号生效；注入内容以「本轮要求优先」为约束，不会覆盖你的显式指令
+      </div>
+    </section>
+
+    <!-- 平台运行策略：管理员可写，普通用户只读 -->
+    <section class="panel policy-panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          <span class="panel-icon soft"><el-icon><Setting /></el-icon></span>
+          <div class="panel-text">
+            <strong>平台运行策略</strong>
+            <small>影响提取、审核、检索、Token 预算与生命周期；仅管理员可修改</small>
+          </div>
+        </div>
+        <div class="policy-head-actions">
+          <span class="policy-mode-chip">{{ isAdmin ? '管理员可编辑' : '只读' }}</span>
+          <el-switch v-if="isAdmin" v-model="policy.enabled" :loading="policySaving" />
+          <el-button v-if="isAdmin" type="primary" size="small" :loading="policySaving" @click="savePolicy">
+            保存策略
+          </el-button>
+        </div>
+      </div>
+
+      <div v-if="isAdmin" class="policy-grid">
+        <label class="policy-field">
+          <span>自动提取</span>
+          <el-select v-model="policy.auto_extract_mode" size="small">
+            <el-option label="规则 + LLM 辅助" value="hybrid" />
+            <el-option label="仅规则" value="rules" />
+          </el-select>
+        </label>
+        <label class="policy-field">
+          <span>自动整理</span>
+          <el-switch v-model="policy.auto_organize" size="small" />
+        </label>
+        <label class="policy-field">
+          <span>审核策略</span>
+          <el-select v-model="policy.review_policy" size="small">
+            <el-option label="低可信/冲突审核" value="low_confidence" />
+            <el-option label="全部审核" value="all" />
+            <el-option label="不审核" value="never" />
+          </el-select>
+        </label>
+        <label class="policy-field">
+          <span>低可信阈值</span>
+          <el-input-number v-model="policy.review_threshold" :min="0" :max="1" :step="0.05" :precision="2" size="small" />
+        </label>
+        <label class="policy-field">
+          <span>检索模式</span>
+          <el-select v-model="policy.retrieval_mode" size="small">
+            <el-option label="混合检索" value="hybrid" />
+            <el-option label="向量检索" value="embedding" />
+            <el-option label="关键词" value="keyword" />
+          </el-select>
+        </label>
+        <label class="policy-field">
+          <span>相关性阈值</span>
+          <el-input-number v-model="policy.score_threshold" :min="0" :max="1" :step="0.05" :precision="2" size="small" />
+        </label>
+        <label class="policy-field">
+          <span>Token 预算</span>
+          <el-input-number v-model="policy.token_budget" :min="100" :max="8000" :step="100" size="small" />
+        </label>
+        <label class="policy-field">
+          <span>最大召回</span>
+          <el-input-number v-model="policy.max_recall" :min="1" :max="50" size="small" />
+        </label>
+        <label class="policy-field">
+          <span>记忆权限范围</span>
+          <el-select v-model="policy.permission_scope" size="small">
+            <el-option label="仅个人私有" value="private" />
+            <el-option label="允许 Agent 专属" value="agent" />
+            <el-option label="允许团队共享" value="team" />
+          </el-select>
+        </label>
+        <label class="policy-field">
+          <span>保留天数</span>
+          <el-input-number v-model="policy.lifecycle_days" :min="0" :max="3650" size="small" />
+        </label>
+        <label class="policy-field">
+          <span>提取模型 ID</span>
+          <el-input v-model="policy.extraction_model_id" size="small" placeholder="留空使用当前运行模型" />
+        </label>
+        <label class="policy-field">
+          <span>Embedding 模型 ID</span>
+          <el-input v-model="policy.embedding_model_id" size="small" placeholder="留空自动选择" />
+        </label>
+      </div>
+
+      <div v-else class="policy-summary">
+        <span class="summary-chip">{{ policy.enabled ? '平台已开启' : '平台已关闭' }}</span>
+        <span class="summary-chip">提取 {{ policy.auto_extract_mode === 'hybrid' ? '规则 + LLM' : '仅规则' }}</span>
+        <span class="summary-chip">检索 {{ policy.retrieval_mode }}</span>
+        <span class="summary-chip">预算 {{ policy.token_budget }} tokens</span>
+        <span class="summary-chip">召回上限 {{ policy.max_recall }}</span>
+        <span class="summary-chip">保留 {{ policy.lifecycle_days }} 天</span>
+      </div>
+
+      <div class="panel-tip">
+        <el-icon><InfoFilled /></el-icon>
+        平台策略与个人偏好叠加生效：个人只能收敛预算与召回数量，不能放大平台上限
       </div>
     </section>
 
@@ -200,10 +319,12 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Aim,
   Clock,
+  Coin,
   Collection,
   Delete,
   Files,
@@ -212,31 +333,57 @@ import {
   MagicStick,
   Plus,
   Refresh,
-  SetUp
+  SetUp,
+  Setting
 } from '@element-plus/icons-vue'
 import {
   clearMemoryItems,
   createMemoryItem,
   deleteMemoryItem,
-  getMemoryConfig,
+  getMemoryPolicy,
+  getMemoryPreferences,
   listMemoryItems,
-  updateMemoryConfig,
+  updateMemoryPolicy,
+  updateMemoryPreferences,
   type MemoryCategory,
-  type MemoryConfig,
-  type MemoryItem
+  type MemoryItem,
+  type MemoryPolicy,
+  type MemoryPreference
 } from '@/api/memory'
+import { fetchMe } from '@/api/auth'
 
 type FilterKey = 'all' | MemoryCategory
 
+const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
+const policySaving = ref(false)
 const creating = ref(false)
 const clearing = ref(false)
+const isAdmin = ref(false)
 
-const config = reactive<MemoryConfig>({
+const prefs = reactive<MemoryPreference>({
+  enabled: true,
+  auto_capture: true,
+  token_budget: 0,
+  max_recall: 0
+})
+const policy = reactive<MemoryPolicy>({
   enabled: false,
   auto_capture: true,
-  inject_limit: 12
+  inject_limit: 12,
+  auto_extract_mode: 'hybrid',
+  auto_organize: true,
+  review_policy: 'low_confidence',
+  review_threshold: 0.6,
+  retrieval_mode: 'hybrid',
+  token_budget: 800,
+  max_recall: 12,
+  score_threshold: 0.15,
+  permission_scope: 'private',
+  lifecycle_days: 180,
+  extraction_model_id: '',
+  embedding_model_id: ''
 })
 const items = ref<MemoryItem[]>([])
 const draft = ref('')
@@ -292,9 +439,16 @@ function formatTime(value: string) {
 async function load() {
   loading.value = true
   try {
-    const [cfg, list] = await Promise.all([getMemoryConfig(), listMemoryItems()])
-    Object.assign(config, cfg.data)
+    const [list, policyRes, prefRes, meRes] = await Promise.all([
+      listMemoryItems(),
+      getMemoryPolicy(),
+      getMemoryPreferences(),
+      fetchMe()
+    ])
     items.value = list.data
+    Object.assign(policy, policyRes.data)
+    Object.assign(prefs, prefRes.data)
+    isAdmin.value = Boolean(meRes.data?.is_superuser || meRes.data?.permissions?.includes('memory.admin'))
   } catch {
     ElMessage.error('加载记忆配置失败')
   } finally {
@@ -305,12 +459,13 @@ async function load() {
 async function persistConfig() {
   saving.value = true
   try {
-    const res = await updateMemoryConfig({
-      enabled: config.enabled,
-      auto_capture: config.auto_capture,
-      inject_limit: config.inject_limit
+    const prefRes = await updateMemoryPreferences({
+      enabled: prefs.enabled,
+      auto_capture: prefs.auto_capture,
+      token_budget: prefs.token_budget,
+      max_recall: prefs.max_recall
     })
-    Object.assign(config, res.data)
+    Object.assign(prefs, prefRes.data)
     return true
   } catch {
     ElMessage.error('保存失败，请重试')
@@ -323,19 +478,66 @@ async function persistConfig() {
 async function onToggleEnabled() {
   const ok = await persistConfig()
   if (!ok) {
-    config.enabled = !config.enabled
+    prefs.enabled = !prefs.enabled
     return
   }
-  ElMessage.success(config.enabled ? '记忆功能已开启' : '记忆功能已关闭')
+  ElMessage.success(prefs.enabled ? '个人记忆已开启' : '个人记忆已关闭')
 }
 
 async function onToggleCapture() {
   const ok = await persistConfig()
-  if (!ok) config.auto_capture = !config.auto_capture
+  if (!ok) prefs.auto_capture = !prefs.auto_capture
 }
 
-async function onLimitChange() {
-  await persistConfig()
+async function onPrefsChange() {
+  saving.value = true
+  try {
+    const res = await updateMemoryPreferences({
+      enabled: prefs.enabled,
+      auto_capture: prefs.auto_capture,
+      token_budget: prefs.token_budget,
+      max_recall: prefs.max_recall
+    })
+    Object.assign(prefs, res.data)
+    ElMessage.success('个人记忆偏好已保存')
+  } catch {
+    ElMessage.error('保存失败，请重试')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function savePolicy() {
+  policySaving.value = true
+  try {
+    const res = await updateMemoryPolicy({
+      enabled: policy.enabled,
+      auto_capture: policy.auto_capture,
+      inject_limit: policy.inject_limit,
+      auto_extract_mode: policy.auto_extract_mode,
+      auto_organize: policy.auto_organize,
+      review_policy: policy.review_policy,
+      review_threshold: policy.review_threshold,
+      retrieval_mode: policy.retrieval_mode,
+      token_budget: policy.token_budget,
+      max_recall: policy.max_recall,
+      score_threshold: policy.score_threshold,
+      permission_scope: policy.permission_scope,
+      lifecycle_days: policy.lifecycle_days,
+      extraction_model_id: policy.extraction_model_id,
+      embedding_model_id: policy.embedding_model_id
+    })
+    Object.assign(policy, res.data)
+    ElMessage.success('平台记忆策略已保存，将影响后续所有对话')
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || '保存失败，请确认管理员权限')
+  } finally {
+    policySaving.value = false
+  }
+}
+
+function openCenter() {
+  router.push('/memory-center')
 }
 
 async function onCreate() {
@@ -397,7 +599,7 @@ onMounted(load)
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding-bottom: 4px;
+  padding: 18px 20px 4px;
   --mem-accent: #4f6ef7;
 }
 
@@ -586,7 +788,7 @@ onMounted(load)
 /* ---------- 策略 ---------- */
 .strategy-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   padding: 14px 16px;
   transition: opacity 0.2s ease;
@@ -638,6 +840,86 @@ onMounted(load)
 
 .limit-input {
   width: 96px;
+}
+
+/* ---------- 平台运行策略 ---------- */
+.policy-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.policy-mode-chip {
+  padding: 2px 9px;
+  font-size: 11px;
+  color: #4f46e5;
+  background: rgba(99, 102, 241, 0.1);
+  border-radius: 999px;
+}
+
+.policy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 18px;
+  padding: 16px;
+}
+
+.policy-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--app-text-2);
+}
+
+.policy-field > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+.policy-field :deep(.el-select),
+.policy-field :deep(.el-input) {
+  width: 170px;
+}
+
+.policy-field :deep(.el-input-number) {
+  width: 128px;
+}
+
+.policy-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px;
+}
+
+.summary-chip {
+  padding: 5px 10px;
+  font-size: 11.5px;
+  color: var(--app-text-2);
+  background: var(--app-surface-soft);
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+}
+
+@media (max-width: 1180px) {
+  .strategy-grid,
+  .policy-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 820px) {
+  .strategy-grid,
+  .policy-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .policy-field {
+    justify-content: flex-start;
+  }
 }
 
 .strategy-card strong {

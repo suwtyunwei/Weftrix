@@ -22,6 +22,11 @@ from sqlalchemy.orm import Session
 
 from ..core import dsh_runtime
 from ..core import memory_service
+from ..core.agent_team import (
+    agent_teams_plugin_enabled,
+    get_agent_team_config,
+    should_activate_team,
+)
 from ..core.aiops_events import AIOpsEventMapper
 from ..core.attachments import process_uploads
 from ..core.code_runner import run_snippet
@@ -186,8 +191,9 @@ async def start_run(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 用户消息落库；首条消息自动命名会话。skip_user_message 用于切换模式后重跑同一问题
+    user_message: Message | None = None
     if not skip_user_message:
-        user_message: Message | None = Message(
+        user_message = Message(
             session_id=session_id, role="user", content_blocks=message_blocks
         )
         db.add(user_message)
@@ -196,20 +202,26 @@ async def start_run(
         db.commit()
         db.refresh(user_message)
 
-        # 记忆采集：开启后从用户消息中提取偏好/事实/指令（失败不影响对话）
+    # 多 Agent 协作判定必须在构建上下文前完成：团队共享记忆只在团队运行时参与
+    # 检索/写入，否则 build_runtime_context 会因 team_id 为空而漏掉团队记忆。
+    # 这里与 run_manager 使用同一套判定（显式开关 / /team 前缀 / always 触发）。
+    team_mode = False
+    if mode != "chat":
         try:
-            memory_service.capture_from_message(
-                db, session.user_id or username, text, session_id=session_id
-            )
-        except Exception:  # noqa: BLE001 - 记忆是增强能力，绝不能阻断正常对话
-            logger.exception("记忆采集失败，已跳过")
-
+            team_mode = bool(
+                should_activate_team(get_agent_team_config(db), text, forced=bool(team))[0]
+            ) and agent_teams_plugin_enabled(db)
+        except Exception:  # noqa: BLE001 - 判定失败按普通会话处理
+            logger.debug("团队模式判定失败，按普通会话处理", exc_info=True)
     context = build_runtime_context(
         db,
         session,
         text=text,
         has_images=any(isinstance(b, dict) and b.get("type") == "image" for b in runtime_blocks),
+        team_id="default" if team_mode else None,
     )
+    # 记忆检索发生在 build_runtime_context 内，这里保持一致，供后续提取任务归属
+    context.team_id = "default" if team_mode else None
     # 思考模式由本次请求决定（前端输入框开关）
     context.thinking = thinking
     # 权限预设由本次请求决定，运行时据此拦截写/高危工具
@@ -224,6 +236,32 @@ async def start_run(
     run_id = await run_manager.start_run(
         SessionLocal, session_id, runtime_blocks, context, team=team
     )
+    # 检索日志回填 run_id，便于 Memory Center 检索调试按运行追溯
+    try:
+        log_id = (context.memory_debug or {}).get("log_id")
+        if log_id:
+            memory_service.attach_retrieval_run(db, log_id, run_id)
+    except Exception:  # noqa: BLE001 - 日志回填失败不影响对话
+        logger.debug("记忆检索日志回填 run_id 失败", exc_info=True)
+
+    # 异步记忆提取：规则 + LLM 辅助，不阻塞本轮 SSE；失败自动重试/降级
+    if user_message is not None and text.strip():
+        try:
+            from ..core import memory_extractor
+
+            memory_extractor.queue_extraction(
+                db,
+                user_id=session.user_id or username,
+                text=text,
+                session_id=session_id,
+                run_id=run_id,
+                message_id=user_message.id,
+                model_config_id=context.model_config_id,
+                agent_id=context.agent_id,
+                team_id=context.team_id,
+            )
+        except Exception:  # noqa: BLE001 - 记忆是增强能力，绝不能阻断正常对话
+            logger.exception("记忆异步提取投递失败，已跳过")
     return RunOut(run_id=run_id, session_id=session_id)
 
 

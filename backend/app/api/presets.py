@@ -10,7 +10,7 @@ from ..config import settings
 from ..core.rbac import scope_union, user_codes
 from ..core.security import require_auth
 from ..database import get_db
-from ..models import ChatSession, Preset, Skill
+from ..models import AgentDeployment, ChatSession, Preset, Skill
 from ..schemas import PresetIn, PresetOut
 
 router = APIRouter(prefix="/api/presets", tags=["presets"])
@@ -47,7 +47,8 @@ def list_presets(
     username: str = Depends(require_auth),
     db: Session = Depends(get_db),
 ) -> list[Preset]:
-    query = db.query(Preset)
+    # hidden 为版本灰度物化的内部预设，不对用户展示
+    query = db.query(Preset).filter(Preset.hidden.is_(False))
     if mode:
         query = query.filter(Preset.mode == mode)
     rows = query.order_by(Preset.created_at).all()
@@ -78,7 +79,7 @@ def update_preset(preset_id: str, body: PresetIn, db: Session = Depends(get_db))
     # 重名校验（排除自身），避免唯一约束触发 500
     _ensure_name_free(db, body.name, exclude_id=preset_id)
     _ensure_skills_exist(db, body.skill_ids)
-    for field, value in body.model_dump().items():
+    for field, value in body.model_dump(exclude_unset=True).items():
         setattr(preset, field, value)
     db.commit()
     db.refresh(preset)
@@ -102,6 +103,10 @@ def delete_preset(preset_id: str, db: Session = Depends(get_db)) -> None:
     # 解绑引用该 Preset 的会话，避免留下失效 preset_id
     db.query(ChatSession).filter(ChatSession.preset_id == preset_id).update(
         {ChatSession.preset_id: None}, synchronize_session=False
+    )
+    # 已发布智能体依赖该预设：删除预设时同步下线，避免留下无法运行的发布记录
+    db.query(AgentDeployment).filter(AgentDeployment.preset_id == preset_id).delete(
+        synchronize_session=False
     )
     db.delete(preset)
     db.flush()

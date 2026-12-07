@@ -66,6 +66,7 @@ const emit = defineEmits<{ 'update:modelValue': [boolean] }>()
 const STORAGE_KEY = 'settings.active_key'
 
 const views: Record<string, Component> = {
+  suggest: defineAsyncComponent(() => import('@/views/settings/SuggestSettingsView.vue')),
   mcp: defineAsyncComponent(() => import('@/views/mcp/McpView.vue')),
   'mcp-server': defineAsyncComponent(() => import('@/views/mcp/McpServerView.vue')),
   plugins: defineAsyncComponent(() => import('@/views/plugins/PluginsView.vue')),
@@ -126,6 +127,12 @@ const firstKey = computed(() => visibleGroups.value[0]?.items[0]?.key ?? 'openap
 const storedKey = localStorage.getItem(STORAGE_KEY) ?? ''
 const activeKey = ref(storedKey in views ? storedKey : (settingsGroups[0]?.items[0]?.key ?? 'openapi'))
 const activeView = computed(() => views[activeKey.value] ?? views[firstKey.value])
+
+/** 供外部快捷入口直接定位到指定设置分区 */
+function openSection(key: string) {
+  if (key in views) activeKey.value = key
+}
+defineExpose({ openSection })
 
 watch(activeKey, (key) => localStorage.setItem(STORAGE_KEY, key))
 watch(visibleGroups, (groups) => {
@@ -300,5 +307,12 @@ watch(visibleGroups, (groups) => {
   flex: 1;
   min-width: 0;
   overflow: auto;
+}
+
+/* 统一右侧内容区规范：所有设置子页面撑满容器，禁止页面自身居中收窄 */
+.sd-content > :deep(*) {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 100%;
 }
 </style>

@@ -26,7 +26,7 @@
         <span class="status-dot" />
         <span>System Online</span>
         <span class="head-divider" />
-        <span>v0.1.0</span>
+        <span>v0.1.1</span>
       </div>
     </header>
 
@@ -358,7 +358,7 @@
 
     <footer class="page-foot">
       <span>© {{ year }} WEFTRIX</span>
-      <span>PRIVATE CLOUD · v0.1.0</span>
+      <span>PRIVATE CLOUD · v0.1.1</span>
     </footer>
   </div>
 </template>

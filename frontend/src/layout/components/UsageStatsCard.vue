@@ -10,18 +10,24 @@
       <div class="usage-card-head">
         <span class="usage-card-label">
           <el-icon :size="13"><DataLine /></el-icon>
-          今日 Tokens
+          {{ stats?.is_admin ? '今日 Tokens（全平台）' : '今日 Tokens' }}
         </span>
         <el-icon class="usage-chevron"><ArrowDown /></el-icon>
       </div>
       <div class="usage-card-value">{{ stats ? compact(stats.today.total_tokens) : '—' }}</div>
       <div class="usage-card-sub">
         <template v-if="stats && stats.today.calls">
-          {{ stats.today.calls }} 次调用 · 输出 {{ compact(stats.today.completion_tokens) }}
+          <template v-if="stats.is_admin && userCount">
+            {{ userCount }} 名用户 · {{ stats.today.calls }} 次调用 · 输出
+            {{ compact(stats.today.completion_tokens) }}
+          </template>
+          <template v-else>
+            {{ stats.today.calls }} 次调用 · 输出 {{ compact(stats.today.completion_tokens) }}
+          </template>
         </template>
         <template v-else>今日暂无用量</template>
       </div>
-      <div class="usage-card-time">更新于 {{ updatedTime }}</div>
+      <div class="usage-card-time">更新于 {{ updatedTime }} · 点击查看{{ stats?.is_admin ? '各用户' : '' }}明细</div>
     </div>
 
     <UsageStatsDialog
@@ -54,6 +60,9 @@ const updatedTime = computed(() => {
   if (isNaN(d.getTime())) return '--:--'
   return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
 })
+
+/** 管理员视图下的用户数（含未归属旧数据归组） */
+const userCount = computed(() => stats.value?.by_user?.length ?? 0)
 
 onMounted(() => {
   load()

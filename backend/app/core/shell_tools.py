@@ -299,7 +299,7 @@ async def execute_shell_tool(
     denied = _checked_deny_reason(command, access_mode)
     if denied:
         raise PermissionError(denied)
-    if not web_search:
+    if not web_search and (access_mode or "workspace").lower() != "full":
         network_denied = _network_deny_reason(command)
         if network_denied:
             raise PermissionError(network_denied)

@@ -99,7 +99,9 @@ PERMISSION_CATALOG: list[dict] = [
         "module": "记忆",
         "items": [
             {"code": "memory.read", "label": "记忆查看", "description": "查看个人长期记忆条目与记忆配置"},
-            {"code": "memory.manage", "label": "记忆管理", "description": "新增、删除记忆条目与修改记忆配置"},
+            {"code": "memory.manage", "label": "记忆管理", "description": "新增、删除记忆条目与修改个人记忆配置"},
+            {"code": "memory.admin", "label": "记忆平台策略", "description": "修改平台级记忆运行策略、审核与归档其他用户记忆"},
+            {"code": "memory.team", "label": "团队共享记忆", "description": "读写团队共享记忆（后端按团队上下文隔离）"},
         ],
     },
     {
@@ -240,6 +242,8 @@ _IMPLIED_BY: dict[str, str] = {
 # 前缀 -> (只读权限, 写入权限, 资源类型, 恒按只读处理的路径前缀)；按 "/" 边界匹配
 _PATH_RULES: list[tuple[str, str, str, str | None, tuple[str, ...]]] = [
     ("/api/sessions", "sessions.read", "sessions.manage", None, ()),
+    # 智能体生成与发布：复用 Agent 预设的读写权限
+    ("/api/agents", "presets.read", "presets.manage", None, ()),
     # 对话开关 → 联网搜索插件启停属于插件管理动作
     ("/api/chat/web-search/state", "chat.run", "plugins.manage", None, ()),
     ("/api/chat", "chat.run", "chat.run", None, ()),
@@ -247,7 +251,11 @@ _PATH_RULES: list[tuple[str, str, str, str | None, tuple[str, ...]]] = [
     ("/api/usage", "usage.read", "usage.read", None, ()),
     ("/api/workspace", "workspace.read", "workspace.manage", None, ()),
     ("/api/scheduled-tasks", "schedules.read", "schedules.manage", None, ()),
+    # 平台记忆策略：查看沿用 memory.read，写操作仅 memory.admin（超管 * 放行）
+    ("/api/memory/policy", "memory.read", "memory.admin", None, ()),
     ("/api/memory", "memory.read", "memory.manage", None, ()),
+    # 问题推荐：普通会话用户可读配置与推荐问题；改配置需要知识库管理权限
+    ("/api/suggest", "sessions.read", "knowledge_base.manage", None, ()),
     ("/api/openapi", "openapi.read", "openapi.read", None, ()),
     ("/api/audit", "audit.read", "audit.read", None, ()),
     ("/api/dsh-web", "plugins.read", "plugins.manage", None, ()),
@@ -288,6 +296,8 @@ _PUBLIC_PREFIXES = (
     "/api/docs",
     "/api/redoc",
     "/api/chat/internal",
+    # 已发布智能体的外部调用：凭证按 Agent 校验，不走平台登录态
+    "/api/public",
 )
 _PUBLIC_EXACT = ("/api/openapi.json",)
 # /api/kb 下非资源 id 的保留段

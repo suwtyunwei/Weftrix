@@ -217,6 +217,12 @@ export interface Preset {
   kb_dataset_name: string | null
   /** 输出来源引用：开启时回答标注知识库来源并展示引用 chip */
   citation_enabled: boolean
+  /** 是否启用对话问题推荐（平台总开关也需开启才生效） */
+  suggest_enabled: boolean
+  /** 绑定的运行模型 id；null=跟随平台默认模型 */
+  model_config_id: string | null
+  /** 来源：default=平台/手动创建，studio=智能体工坊自动生成 */
+  origin?: 'default' | 'studio'
   is_active: boolean
 }
 
@@ -592,6 +598,17 @@ export interface UsageSession extends UsageBucket {
   title: string
 }
 
+/** 用户维度用量（仅管理员可见） */
+export interface UsageUser extends UsageBucket {
+  user: string
+}
+
+/** 对外智能体维度用量（仅管理员可见） */
+export interface UsageAgent extends UsageBucket {
+  agent_id: string
+  agent: string
+}
+
 /** 单次调用的用量明细 */
 export interface UsageRecord extends UsageBucket {
   time: string
@@ -610,6 +627,12 @@ export interface UsageStats {
   by_day: UsageDay[]
   by_model: UsageModel[]
   by_session: UsageSession[]
+  /** 管理员专用：按用户聚合的用量排行；普通用户接口不返回 */
+  by_user?: UsageUser[]
+  /** 管理员专用：对外发布智能体的用量排行；普通用户接口不返回 */
+  by_agent?: UsageAgent[]
+  /** 当前请求者是否管理员（决定前端是否展示用户排行） */
+  is_admin?: boolean
   recent: UsageRecord[]
 }
 
@@ -1010,6 +1033,12 @@ export interface AgentTeamRole {
   name: string
   role: string
   description: string
+  /** 成员模型模式：inherit 继承团队模型 / explicit 独立指定 / route 智能路由 */
+  model_mode?: 'inherit' | 'explicit' | 'route'
+  /** explicit 模式下选择的模型配置 id */
+  model_config_id?: string | null
+  /** 复用已有 Agent Preset：成员执行时应用该预设的提示词 / 技能 / MCP / 插件 */
+  preset_id?: string | null
 }
 
 export interface AgentTeamConfig {
@@ -1025,6 +1054,13 @@ export interface AgentTeamConfig {
   /** 质量门禁：需求→实现→验证→审查→集成，验证/审查不通过时团队结论为 fail */
   quality_gate?: boolean
   member_model_config_id: string | null
+  /** 任务级智能路由策略：quality / speed / cost */
+  routing_strategy?: 'quality' | 'speed' | 'cost'
+  /** 模型故障切换：开启后主模型可恢复错误会按顺序切换备用模型 */
+  failover_enabled?: boolean
+  failover_model_ids?: string[]
+  failover_retries?: number
+  failover_timeout_s?: number
   roles: AgentTeamRole[]
   updated_at?: string | null
 }
@@ -1043,6 +1079,21 @@ export type AgentTeamPhase =
   | 'completed'
   | 'failed'
 
+export interface AgentTeamFailoverEntry {
+  attempt: number
+  model: string
+  provider: string
+  config_id?: string | null
+  label?: string
+  role?: string
+  outcome: 'failed' | 'success'
+  kind?: string
+  reason?: string
+  elapsed_ms?: number
+  /** 团队快照聚合后附带：发生切换的成员 */
+  member?: string
+}
+
 export interface AgentTeamMember {
   name: string
   role: string
@@ -1051,6 +1102,11 @@ export interface AgentTeamMember {
   task_id: string | null
   output: string
   model: string
+  /** 成员模型模式与选择原因（0.1.1） */
+  model_mode?: 'inherit' | 'explicit' | 'route'
+  model_config_id?: string | null
+  model_reason?: string
+  failover?: AgentTeamFailoverEntry[]
   /** 仅前端：成员实时流式输出（截断展示用） */
   live?: string
 }
@@ -1087,6 +1143,11 @@ export interface AgentTeamState {
   verdict?: 'pass' | 'fail' | ''
   /** 未通过的验证/审查任务 id */
   gate_failures?: string[]
+  /** 队长汇总使用的模型（0.1.1） */
+  captain_model?: string
+  routing_strategy?: 'quality' | 'speed' | 'cost' | ''
+  failover_enabled?: boolean
+  failover_trace?: AgentTeamFailoverEntry[]
 }
 
 /** 成员会话回放条目：一段推理/正文、一次工具调用或一条错误 */
@@ -1141,7 +1202,15 @@ export interface AgentTeamSummary {
 
 export interface AgentTeamPlanPreview {
   team_name: string
-  members: Array<{ name: string; role: string; description: string }>
+  members: Array<{
+    name: string
+    role: string
+    description: string
+    model?: string
+    model_name?: string
+    model_mode?: 'inherit' | 'explicit' | 'route'
+    model_reason?: string
+  }>
   tasks: Array<{
     id: string
     subject: string

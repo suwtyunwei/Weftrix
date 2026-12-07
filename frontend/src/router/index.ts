@@ -8,6 +8,13 @@ const router = createRouter({
       component: () => import('@/views/login/LoginView.vue'),
       meta: { title: '登录', public: true }
     },
+    // 网页嵌入助手：独立页面（iframe 内使用），不经过平台布局与登录
+    {
+      path: '/embed',
+      name: 'AgentEmbed',
+      component: () => import('@/views/embed/EmbedChatView.vue'),
+      meta: { title: 'AI 助手', public: true }
+    },
     {
       path: '/',
       component: () => import('@/layout/AppLayout.vue'),
@@ -18,6 +25,36 @@ const router = createRouter({
           name: 'Chat',
           component: () => import('@/views/chat/ChatView.vue'),
           meta: { title: '对话', icon: 'ChatDotRound' }
+        },
+        {
+          path: 'agents',
+          name: 'AgentList',
+          component: () => import('@/views/agents/AgentListView.vue'),
+          meta: { title: '我的智能体', icon: 'MagicStick' }
+        },
+        {
+          path: 'agents/create',
+          name: 'AgentStudio',
+          component: () => import('@/views/agents/AgentStudioView.vue'),
+          meta: { title: '一键生成', icon: 'MagicStick' }
+        },
+        {
+          path: 'agents/:agentId/experience',
+          name: 'AgentExperience',
+          component: () => import('@/views/agents/AgentExperienceView.vue'),
+          meta: { title: '智能体体验', icon: 'ChatDotRound' }
+        },
+        {
+          path: 'agents/:agentId/publish',
+          name: 'AgentPublish',
+          component: () => import('@/views/agents/AgentPublishView.vue'),
+          meta: { title: '发布与集成', icon: 'Promotion' }
+        },
+        {
+          path: 'memory-center',
+          name: 'MemoryCenter',
+          component: () => import('@/views/memory/MemoryCenterView.vue'),
+          meta: { title: '记忆中心', icon: 'Collection' }
         },
         {
           path: 'history',

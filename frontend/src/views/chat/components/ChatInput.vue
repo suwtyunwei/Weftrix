@@ -157,6 +157,60 @@
             <i class="state-dot" />
           </button>
 
+          <!-- 对话内快捷添加记忆：🧠+ -->
+          <el-popover
+            v-model:visible="memoryOpen"
+            placement="top-start"
+            :width="296"
+            trigger="click"
+            popper-class="memory-add-popper"
+          >
+            <template #reference>
+              <button
+                type="button"
+                class="icon-btn memory-add-btn"
+                data-testid="memory-add"
+                title="添加记忆（🧠+）"
+              >
+                <span class="memory-add-emoji">🧠</span>
+                <span class="memory-add-plus">+</span>
+              </button>
+            </template>
+            <div class="memory-add-panel">
+              <div class="memory-add-head">
+                <span class="memory-add-orb">🧠</span>
+                <div class="memory-add-copy">
+                  <strong>让助手记住</strong>
+                  <small>保存后会在相关对话中自动引用</small>
+                </div>
+              </div>
+              <el-input
+                v-model="memoryDraft"
+                size="small"
+                maxlength="120"
+                placeholder="例如：我负责支付系统"
+                @keydown.enter.prevent="submitMemory"
+              />
+              <div class="memory-add-actions">
+                <button type="button" class="memory-cancel" @click="memoryOpen = false">
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="memory-save"
+                  :disabled="!memoryDraft.trim() || memorySaving"
+                  @click="submitMemory"
+                >
+                  {{ memorySaving ? '保存中…' : '记住' }}
+                </button>
+              </div>
+              <div v-if="memorySaved" class="memory-add-success">
+                <span>✓</span> 已记住，可在顶部 🧠 角标查看
+              </div>
+              <p v-else class="memory-add-hint">写入后可在对话顶部 🧠 角标中查看</p>
+            </div>
+          </el-popover>
+
           <!-- 权限预设：控制本次对话允许执行的工具范围（Chat 模式不调用工具，隐藏该入口） -->
           <div v-if="assistantMode === 'agent'" ref="modeWrap" class="mode-wrap">
             <button
@@ -286,6 +340,7 @@ import {
 } from '@element-plus/icons-vue'
 import type { UploadFile } from 'element-plus'
 import { getWebSearchStatus, setWebSearchState } from '@/api/webSearch'
+import { createMemoryItem, type MemoryItem } from '@/api/memory'
 
 const props = defineProps<{
   /** 当前是否正在回复 */
@@ -323,6 +378,8 @@ const emit = defineEmits<{
   (e: 'cancel'): void
   /** 切换对话中「联网搜索来源」卡片的显示 */
   (e: 'update:showWebSources', value: boolean): void
+  /** 用户在输入框内手动添加了一条记忆 */
+  (e: 'memory-created', item: MemoryItem): void
 }>()
 
 const THINKING_KEY = 'aiops-chat-thinking'
@@ -366,6 +423,39 @@ const focused = ref(false)
 // 思考模式：开启时模型先输出推理过程，关闭时直接回答
 const thinking = ref(localStorage.getItem(THINKING_KEY) !== '0')
 watch(thinking, (v) => localStorage.setItem(THINKING_KEY, v ? '1' : '0'))
+
+// 对话内快捷添加记忆
+const memoryOpen = ref(false)
+const memoryDraft = ref('')
+const memorySaving = ref(false)
+const memorySaved = ref(false)
+let memoryDoneTimer: number | undefined
+
+watch(memoryOpen, (open) => {
+  if (!open) memorySaved.value = false
+})
+
+async function submitMemory() {
+  const content = memoryDraft.value.trim()
+  if (!content || memorySaving.value) return
+  memorySaving.value = true
+  try {
+    const res = await createMemoryItem(content, 'fact')
+    emit('memory-created', res.data)
+    ElMessage.success({ message: `已记住：${res.data.content}`, duration: 2200 })
+    memorySaved.value = true
+    memoryDraft.value = ''
+    window.clearTimeout(memoryDoneTimer)
+    memoryDoneTimer = window.setTimeout(() => {
+      memorySaved.value = false
+      memoryOpen.value = false
+    }, 1200)
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || '保存记忆失败，请稍后重试')
+  } finally {
+    memorySaving.value = false
+  }
+}
 
 // 联网搜索开关：状态与「联网搜索」插件（dsh-web-search）双向同步，
 // 开关读写插件启停，因此不再使用本地 localStorage 记录。
@@ -427,7 +517,17 @@ function setMode(mode: AssistantMode) {
   if (mode === 'agent' && props.agentAllowed === false) return
   assistantMode.value = mode
 }
-defineExpose({ setMode })
+/** 供父组件把推荐问题等外部文本填入输入框（不自动发送） */
+function setText(value: string) {
+  text.value = value
+}
+/** 供父组件点击推荐问题后直接发送 */
+function sendText(value: string) {
+  if (props.sending || !value?.trim()) return
+  text.value = value
+  void handleSend()
+}
+defineExpose({ setMode, setText, sendText })
 const modeOpen = ref(false)
 const modeWrap = ref<HTMLElement | null>(null)
 const currentMode = computed(
@@ -462,7 +562,10 @@ function onBlur() {
 }
 
 onMounted(() => document.addEventListener('click', onDocClick))
-onBeforeUnmount(() => document.removeEventListener('click', onDocClick))
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocClick)
+  window.clearTimeout(memoryDoneTimer)
+})
 
 function onDocClick(event: MouseEvent) {
   if (!modeOpen.value) return
@@ -643,7 +746,10 @@ async function handleSend() {
 
 <style scoped lang="scss">
 .chat-input {
-  padding: 10px 20px 16px;
+  position: relative;
+  z-index: 2;
+  flex: none;
+  padding: 6px 16px 16px;
   background: transparent;
 }
 
@@ -690,16 +796,21 @@ async function handleSend() {
 
 .composer {
   position: relative;
-  padding: 10px 12px 8px;
-  background: #fff;
-  border: 1px solid rgb(148 163 184 / 25%);
+  padding: 12px 14px 10px;
+  background: rgb(255 255 255 / 96%);
+  border: 1px solid #e3eaf7;
   border-radius: 16px;
-  box-shadow: 0 2px 12px rgb(15 23 42 / 4%);
-  transition: border-color 0.2s, box-shadow 0.2s;
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 3%),
+    0 8px 28px -12px rgb(53 91 155 / 18%);
+  transition: border-color 0.2s, box-shadow 0.2s, background-color 0.2s;
 
   &.focused {
-    border-color: rgb(14 165 233 / 55%);
-    box-shadow: 0 0 0 4px rgb(14 165 233 / 10%), 0 4px 16px rgb(15 23 42 / 6%);
+    background: #fff;
+    border-color: rgb(71 120 245 / 48%);
+    box-shadow:
+      0 0 0 4px rgb(71 120 245 / 10%),
+      0 10px 30px -12px rgb(53 91 155 / 22%);
   }
 }
 
@@ -718,16 +829,20 @@ async function handleSend() {
 
 .composer-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
 .composer-tools {
   display: flex;
+  flex: 1;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
+  min-width: 0;
 
   :deep(.upload-btn) {
     display: inline-flex;
@@ -738,19 +853,20 @@ async function handleSend() {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 29px;
+  height: 29px;
   font-size: 15px;
-  color: #64748b;
+  color: #6f7f99;
   cursor: pointer;
   background: transparent;
-  border: none;
-  border-radius: 8px;
-  transition: all 0.2s;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
 
   &:hover {
-    color: #0284c7;
-    background: #f1f5f9;
+    color: #4778f5;
+    background: #f1f6ff;
+    border-color: #e3ecfc;
   }
 }
 
@@ -759,18 +875,19 @@ async function handleSend() {
   display: inline-flex;
   gap: 2px;
   padding: 2px;
-  border: 1px solid var(--app-border);
+  margin-right: 2px;
+  border: 1px solid #e7edf6;
   border-radius: 999px;
-  background: var(--app-surface-soft);
+  background: #f7f9fd;
 
   .assistant-mode-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
     padding: 3px 10px;
-    font-size: 12px;
+    font-size: 11px;
     line-height: 18px;
-    color: var(--app-text-2);
+    color: #6f7f99;
     cursor: pointer;
     border: 0;
     border-radius: 999px;
@@ -778,23 +895,23 @@ async function handleSend() {
     transition: all 0.16s ease;
 
     &:hover {
-      color: var(--app-primary);
+      color: #4778f5;
     }
 
     &:disabled {
-      color: var(--app-text-3);
+      color: #b0bcc9;
       cursor: not-allowed;
       opacity: 0.5;
     }
 
     &:disabled:hover {
-      color: var(--app-text-3);
+      color: #b0bcc9;
     }
 
     &.active {
       color: #fff;
       background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
-      box-shadow: 0 1px 4px rgb(99 102 241 / 32%);
+      box-shadow: 0 2px 6px rgb(99 102 241 / 30%);
     }
   }
 }
@@ -803,39 +920,41 @@ async function handleSend() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
+  height: 29px;
   padding: 0 10px;
-  margin-right: 4px;
-  font-size: 12px;
+  margin-right: 2px;
+  font-size: 11px;
   font-family: inherit;
-  color: var(--app-text-3);
+  color: #6f7f99;
   cursor: pointer;
-  background: var(--app-surface-soft);
-  border: 1px solid var(--app-border);
+  background: #fff;
+  border: 1px solid #e7edf6;
   border-radius: 999px;
-  transition: color 0.18s, background-color 0.18s, border-color 0.18s;
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease,
+    box-shadow 0.16s ease;
 
   .state-dot {
     width: 6px;
     height: 6px;
-    background: var(--app-border-strong);
+    background: #c4cfdd;
     border-radius: 50%;
     transition: background-color 0.18s, box-shadow 0.18s;
   }
 
   &:hover {
-    color: var(--app-primary);
-    background: var(--app-surface-hover);
+    color: #4778f5;
+    border-color: rgb(71 120 245 / 28%);
+    background: #f8faff;
   }
 
   &.active {
-    color: var(--app-primary);
-    background: var(--app-primary-soft);
-    border-color: var(--app-primary);
+    color: #3479e8;
+    background: #eef4ff;
+    border-color: #cbdcff;
 
     .state-dot {
-      background: var(--app-primary);
-      box-shadow: 0 0 0 3px var(--app-primary-soft);
+      background: #3479e8;
+      box-shadow: 0 0 0 3px rgb(52 121 232 / 12%);
     }
   }
 }
@@ -850,16 +969,16 @@ async function handleSend() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  font-size: 12px;
+  height: 29px;
+  padding: 0 10px;
+  font-size: 11px;
   font-family: inherit;
-  color: var(--app-text-2);
+  color: #6f7f99;
   cursor: pointer;
-  background: var(--app-surface-soft);
-  border: 1px solid var(--app-border);
+  background: #fff;
+  border: 1px solid #e7edf6;
   border-radius: 999px;
-  transition: color 0.18s, background-color 0.18s, border-color 0.18s;
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
 
   .mode-chevron {
     font-size: 11px;
@@ -871,26 +990,27 @@ async function handleSend() {
   }
 
   &:hover {
-    color: var(--app-primary);
-    background: var(--app-surface-hover);
+    color: #4778f5;
+    border-color: rgb(71 120 245 / 28%);
+    background: #f8faff;
   }
 
   &.mode-readonly {
-    color: #d48806;
-    border-color: rgb(230 162 60 / 45%);
-    background: rgb(230 162 60 / 10%);
+    color: #b98212;
+    border-color: #f3e3c2;
+    background: #fffaf0;
   }
 
   &.mode-workspace {
-    color: var(--app-primary);
-    border-color: rgb(93 135 255 / 40%);
-    background: var(--app-primary-softer);
+    color: #3479e8;
+    border-color: #cbdcff;
+    background: #eef4ff;
   }
 
   &.mode-full {
-    color: #e04b4b;
-    border-color: rgb(245 108 108 / 42%);
-    background: rgb(245 108 108 / 10%);
+    color: #d96b79;
+    border-color: #f7dce1;
+    background: #fff7f8;
   }
 }
 
@@ -996,9 +1116,17 @@ async function handleSend() {
 }
 
 .composer-hint {
+  flex-shrink: 0;
   margin-left: 8px;
-  font-size: 11.5px;
-  color: #b0bcc9;
+  font-size: 11px;
+  color: #9aa6b8;
+  white-space: nowrap;
+}
+
+@media (max-width: 1280px) {
+  .composer-hint {
+    display: none;
+  }
 }
 
 .team-command-tip {
@@ -1028,17 +1156,20 @@ async function handleSend() {
 
 .send-btn {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 5px;
-  padding: 7px 16px;
-  font-size: 13px;
+  height: 36px;
+  padding: 0 16px;
+  font-size: 12.5px;
+  font-weight: 600;
   color: #fff;
   cursor: pointer;
-  background: linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%);
+  background: linear-gradient(110deg, #397cf5 0%, #7655f5 100%);
   border: none;
   border-radius: 10px;
-  box-shadow: 0 2px 8px rgb(14 165 233 / 25%);
-  transition: all 0.2s;
+  box-shadow: 0 5px 12px rgb(93 115 245 / 22%);
+  transition: box-shadow 0.18s, transform 0.18s, opacity 0.18s;
 
   /* 停止态：醒目的红色，给用户强烈视觉提示「正在执行可中断」 */
   &.stop-btn {
@@ -1056,14 +1187,14 @@ async function handleSend() {
   }
 
   &:not(:disabled):hover {
-    box-shadow: 0 4px 14px rgb(14 165 233 / 35%);
+    box-shadow: 0 7px 18px rgb(93 115 245 / 32%);
     transform: translateY(-1px);
   }
 
   &:disabled {
-    color: #94a3b8;
+    color: #a8b4c4;
     cursor: not-allowed;
-    background: #e2e8f0;
+    background: #e8edf5;
     box-shadow: none;
   }
 }
@@ -1183,5 +1314,169 @@ async function handleSend() {
       box-shadow: 0 6px 16px rgb(245 108 108 / 28%);
     }
   }
+}
+
+/* ---------- 输入框内：🧠+ 快捷添加记忆 ---------- */
+.memory-add-btn {
+  position: relative;
+  font-size: 13px;
+
+  .memory-add-emoji {
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .memory-add-plus {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    display: grid;
+    place-items: center;
+    width: 10px;
+    height: 10px;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+    color: #fff;
+    background: linear-gradient(135deg, #6366f1, #a855f7);
+    border-radius: 50%;
+  }
+
+  &:hover {
+    color: #6d28d9;
+    background: rgb(124 58 237 / 8%);
+  }
+}
+
+.memory-add-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px;
+}
+
+.memory-add-head {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+}
+
+.memory-add-orb {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  font-size: 16px;
+  background: linear-gradient(135deg, rgb(99 102 241 / 14%), rgb(168 85 247 / 12%));
+  border-radius: 10px;
+}
+
+.memory-add-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+
+  strong {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--app-text-1);
+  }
+
+  small {
+    font-size: 10.5px;
+    color: var(--app-text-3);
+  }
+}
+
+.memory-add-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+
+  button {
+    height: 28px;
+    padding: 0 14px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    border-radius: 8px;
+    transition: all 0.16s ease;
+  }
+
+  .memory-cancel {
+    color: var(--app-text-2);
+    background: transparent;
+    border: 1px solid var(--app-border);
+
+    &:hover {
+      background: var(--app-surface-soft);
+    }
+  }
+
+  .memory-save {
+    color: #fff;
+    background: linear-gradient(135deg, #6366f1, #a855f7);
+    border: none;
+    box-shadow: 0 6px 14px rgb(99 102 241 / 24%);
+
+    &:disabled {
+      cursor: not-allowed;
+      opacity: 0.5;
+      box-shadow: none;
+    }
+  }
+}
+
+.memory-add-hint {
+  margin: 0;
+  font-size: 10px;
+  color: var(--app-text-3);
+  text-align: center;
+}
+
+.memory-add-success {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #047857;
+  background: rgb(16 185 129 / 10%);
+  border-radius: 8px;
+  animation: memory-success-in 0.24s ease;
+
+  span {
+    display: grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    font-size: 9px;
+    color: #fff;
+    background: #10b981;
+    border-radius: 50%;
+  }
+}
+
+@keyframes memory-success-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+:global(.memory-add-popper.el-popover) {
+  padding: 12px 13px;
+  border: 1px solid rgb(99 102 241 / 16%);
+  border-radius: 14px;
+  box-shadow: 0 16px 38px rgb(15 23 42 / 14%);
 }
 </style>

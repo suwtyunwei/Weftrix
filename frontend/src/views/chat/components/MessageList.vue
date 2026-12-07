@@ -1,5 +1,11 @@
 <template>
-  <el-scrollbar ref="scrollbarRef" class="message-scroll" wrap-class="message-wrap" @scroll="handleScroll">
+  <el-scrollbar
+    ref="scrollbarRef"
+    class="message-scroll"
+    wrap-class="message-wrap"
+    @scroll="handleScroll"
+    @wheel.passive="handleWheel"
+  >
     <div class="message-list">
       <!-- 空状态：与 Weftrix 智能助手一致的欢迎视图 -->
       <div v-if="!messages.length" class="empty-state">
@@ -183,22 +189,13 @@
                 </div>
               </div>
 
-              <!-- 工具调用卡片 -->
-              <div v-else-if="isToolBlock(block)" class="tool-call-item">
-                <div class="tool-call-head">
-                  <span class="tool-call-icon">
-                    <el-icon><Tools /></el-icon>
-                  </span>
-                  <span class="tool-call-name">{{ toolLabel(block) }}</span>
-                  <span
-                    class="tool-call-status"
-                    :class="block.status === 'error' ? 'error' : block.status === 'running' ? 'running' : 'success'"
-                  >
-                    {{ block.status === 'running' ? '执行中' : block.status === 'error' ? '失败' : '成功' }}
-                  </span>
-                </div>
-                <div v-if="block.result" class="tool-call-result">{{ block.result }}</div>
-              </div>
+              <!-- 连续工具调用：同一段内合并为一个分组，减少重复卡片 -->
+              <template v-else-if="isToolBlock(block)">
+                <ToolCallGroup
+                  v-if="isToolGroupStart(msg, i)"
+                  :entries="toolGroupEntries(msg, i)"
+                />
+              </template>
 
               <!-- 错误提示：模型调用失败等，常驻展示、不折叠、不随刷新消失 -->
               <div v-else-if="isErrorBlock(block)" class="block-error">
@@ -481,12 +478,13 @@
 import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import { ElMessage } from 'element-plus'
-import { ArrowDown, Check, Document, EditPen, Loading, Search, Switch, Timer, Tools, User, WarningFilled } from '@element-plus/icons-vue'
+import { ArrowDown, Check, Document, EditPen, Loading, Search, Switch, Timer, User, WarningFilled } from '@element-plus/icons-vue'
 import { runCode, type RunCodeResult } from '@/api/chat'
 import { attachmentUrl } from '@/api/workspace'
 import { previewKbDocument, resolveKbDocument } from '@/api/ownKb'
 import type { ContentBlock } from '@/types'
 import DocPreviewDialog from './DocPreviewDialog.vue'
+import ToolCallGroup from './ToolCallGroup.vue'
 
 // html: false 关闭内联 HTML，避免模型输出注入脚本；breaks 让单换行也成行
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true, typographer: false })
@@ -967,15 +965,19 @@ export interface DisplayMessage {
   completionTokens?: number
 }
 
-const props = defineProps<{
-  messages: DisplayMessage[]
-  /** 当前会话 ID：代码块运行需要归属校验 */
-  sessionId?: string
-  /** 是否编程模式：仅该模式展示代码块「运行」按钮 */
-  codingMode?: boolean
-  /** 是否展示联网搜索来源卡片（关闭后整块不渲染） */
-  showWebSources?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    messages: DisplayMessage[]
+    /** 当前会话 ID：代码块运行需要归属校验 */
+    sessionId?: string
+    /** 是否编程模式：仅该模式展示代码块「运行」按钮 */
+    codingMode?: boolean
+    /** 是否展示联网搜索来源卡片（关闭后整块不渲染） */
+    showWebSources?: boolean
+  }>(),
+  // 布尔 prop 缺省时 Vue 会转为 false，这里显式默认展示来源卡片
+  { sessionId: '', codingMode: false, showWebSources: true }
+)
 
 // 流式期间每秒刷新「当前时间」，驱动回复耗时实时跳动
 const now = ref(Date.now())
@@ -1081,26 +1083,32 @@ function handleScroll() {
   autoScrollEnabled.value = distanceFromBottom <= AUTO_SCROLL_THRESHOLD
 }
 
-// 推理面板折叠状态：默认折叠，点击展开查看全文
-const reasoningCollapsed = reactive<Record<string, boolean>>({})
+// 用户主动向上滚动时立即暂停自动跟随，避免流式输出把正在看的历史内容拉回底部
+function handleWheel(event: WheelEvent) {
+  if (event.deltaY < 0) autoScrollEnabled.value = false
+}
+
+// 推理面板默认展开：生成中实时展示推理，完成后也保留全文，用户可手动收起
+const reasoningExpanded = reactive<Record<string, boolean>>({})
 
 function isReasoningOpen(msg: DisplayMessage): boolean {
-  return !!reasoningCollapsed[msg.id]
+  const state = reasoningExpanded[msg.id]
+  return state === undefined ? true : state
 }
 
 function toggleReasoning(msg: DisplayMessage) {
-  reasoningCollapsed[msg.id] = !reasoningCollapsed[msg.id]
+  reasoningExpanded[msg.id] = !isReasoningOpen(msg)
 }
 
 // 新内容（正文或推理）到达时，仅当用户在底部附近才自动滚动
 watch(
   () =>
     props.messages
-      .map(
-        (m) =>
-          m.content_blocks.reduce((n, b) => n + (blockText(b)?.length || 0), 0) +
-          (m.streaming ? 1 : 0)
-      )
+      .map((m) => {
+        const textLength = m.content_blocks.reduce((n, b) => n + (blockText(b)?.length || 0), 0)
+        // 工具卡片新增/状态变化会改变块数量，需要一起触发跟随滚动
+        return `${textLength}:${m.content_blocks.length}:${m.streaming ? 1 : 0}`
+      })
       .join(','),
   async () => {
     if (!autoScrollEnabled.value) return
@@ -1108,6 +1116,18 @@ watch(
     scrollToBottom()
   },
   { deep: true }
+)
+
+// 用户自己发出新消息时，即使正在回看历史也回到最新一条
+watch(
+  () => props.messages.length,
+  async (next, prev) => {
+    if (next <= prev) return
+    if (props.messages[next - 1]?.role !== 'user') return
+    autoScrollEnabled.value = true
+    await nextTick()
+    scrollToBottom()
+  }
 )
 
 function scrollToBottom() {
@@ -1179,8 +1199,20 @@ function isFileBlock(b: ContentBlock) {
   return t === 'file' && Boolean(b.name ?? b.filename ?? b.file_name ?? b.path ?? b.url)
 }
 
-function toolLabel(b: ContentBlock) {
-  return b.label ?? b.name ?? 'MCP 工具'
+// ---- 连续工具调用分组：同一段内相邻 tool_call 合并展示 ----
+function isToolGroupStart(msg: DisplayMessage, index: number) {
+  if (!isToolBlock(msg.content_blocks[index])) return false
+  return index === 0 || !isToolBlock(msg.content_blocks[index - 1])
+}
+
+function toolGroupEntries(msg: DisplayMessage, index: number) {
+  const entries: { block: ContentBlock; index: number; key: string }[] = []
+  for (let i = index; i < msg.content_blocks.length; i += 1) {
+    const block = msg.content_blocks[i]
+    if (!isToolBlock(block)) break
+    entries.push({ block, index: i, key: `${msg.id}:${i}` })
+  }
+  return entries
 }
 
 function blockText(b: ContentBlock) {
@@ -1285,11 +1317,15 @@ function hasText(msg: DisplayMessage) {
 }
 
 .message-list {
-  padding: 24px 28px;
   display: flex;
   flex-direction: column;
   gap: 20px;
+  width: 100%;
+  max-width: 1320px;
   min-height: 100%;
+  /* 左右留白对称收窄，助手与工具卡片获得更完整的可用宽度 */
+  padding: 24px 12px 28px;
+  margin: 0 auto;
   box-sizing: border-box;
 }
 
@@ -1362,7 +1398,7 @@ function hasText(msg: DisplayMessage) {
 .message {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
+  gap: 10px;
   animation: message-in 0.28s ease-out;
 
   &.user {
@@ -1455,10 +1491,32 @@ function hasText(msg: DisplayMessage) {
   gap: 5px;
 }
 
-// 助手回复承载表格/代码，给更宽的展示空间
+// 助手回复承载表格/代码/工具卡片，给更宽的展示空间
 .message.assistant .message-body,
 .message.system .message-body {
-  max-width: 88%;
+  max-width: 94%;
+}
+
+@media (max-width: 768px) {
+  .message-list {
+    gap: 16px;
+    padding: 18px 10px 22px;
+  }
+
+  .message-body {
+    max-width: 86%;
+  }
+
+  .message.assistant .message-body,
+  .message.system .message-body {
+    max-width: 96%;
+  }
+
+  .message-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+  }
 }
 
 .message-meta {
@@ -1953,71 +2011,211 @@ function hasText(msg: DisplayMessage) {
 .tool-call-item {
   margin-bottom: 10px;
   overflow: hidden;
-  border: 1px solid rgb(148 163 184 / 20%);
+  background: #fff;
+  border: 1px solid #e5ecf8;
   border-radius: 12px;
-  background: linear-gradient(180deg, #fbfdff 0%, #f8fafc 100%);
+  box-shadow: 0 3px 12px rgb(38 70 120 / 3%);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+
+  &:hover {
+    border-color: rgb(99 102 241 / 24%);
+    box-shadow: 0 6px 18px rgb(56 89 190 / 6%);
+  }
+
+  &.is-running {
+    border-color: rgb(57 120 246 / 26%);
+    box-shadow: 0 3px 14px rgb(57 120 246 / 7%);
+  }
+
+  &.is-error {
+    border-color: rgb(240 98 112 / 24%);
+  }
 
   .tool-call-head {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 9px 13px;
+    gap: 9px;
+    min-height: 44px;
+    padding: 8px 12px;
+    cursor: pointer;
+    user-select: none;
+    outline: none;
+
+    &:focus-visible {
+      box-shadow: inset 0 0 0 2px rgb(57 120 246 / 40%);
+    }
   }
 
   .tool-call-icon {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 22px;
-    font-size: 12px;
+    width: 24px;
+    height: 24px;
+    font-size: 13px;
     color: #fff;
-    background: linear-gradient(135deg, #38bdf8 0%, #6366f1 100%);
+    background: linear-gradient(145deg, #45b9f0 0%, #4778f5 100%);
     border-radius: 7px;
-    flex-shrink: 0;
+    box-shadow: 0 2px 6px rgb(71 120 245 / 24%);
+  }
+
+  &.is-error .tool-call-icon {
+    background: linear-gradient(145deg, #f58a94 0%, #e05a69 100%);
+    box-shadow: 0 2px 6px rgb(224 90 105 / 22%);
+  }
+
+  .tool-spin {
+    animation: tool-spin 1s linear infinite;
+  }
+
+  .tool-call-title {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
   }
 
   .tool-call-name {
-    flex: 1;
     overflow: hidden;
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: 12.5px;
-    color: #334155;
+    font-weight: 600;
+    color: #344763;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tool-call-summary {
+    overflow: hidden;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #8b9ab1;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .tool-call-status {
-    padding: 2px 8px;
-    font-size: 11px;
+    flex-shrink: 0;
+    padding: 3px 9px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.4;
     border-radius: 999px;
 
     &.running {
-      color: #0369a1;
-      background: rgb(14 165 233 / 12%);
+      color: #3479e8;
+      background: #edf4ff;
     }
 
     &.success {
-      color: #15803d;
-      background: rgb(22 163 74 / 12%);
+      color: #149b78;
+      background: #e6f8f2;
     }
 
     &.error {
-      color: #b91c1c;
-      background: rgb(220 38 38 / 12%);
+      color: #e05a69;
+      background: #fff0f1;
     }
   }
 
-  .tool-call-result {
-    max-height: 96px;
-    overflow-y: auto;
-    padding: 8px 12px;
+  .tool-call-expand {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 3px;
+    padding: 4px 7px;
+    font-family: inherit;
+    font-size: 10.5px;
+    color: #93a0b4;
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    border-radius: 7px;
+    transition: color 0.16s ease, background-color 0.16s ease;
+
+    .el-icon {
+      font-size: 10px;
+      transition: transform 0.18s ease;
+    }
+
+    &.expanded .el-icon {
+      transform: rotate(180deg);
+    }
+
+    &:hover {
+      color: #4778f5;
+      background: rgb(71 120 245 / 8%);
+    }
+  }
+
+  .tool-call-body {
+    padding: 2px 12px 11px;
+    border-top: 1px dashed #edf0f6;
+  }
+
+  .tool-section {
+    margin-top: 9px;
+  }
+
+  .tool-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #647493;
+  }
+
+  .tool-section-empty {
+    font-weight: 400;
+    color: #aab4c4;
+  }
+
+  .tool-section-live {
+    font-weight: 500;
+    color: #3479e8;
+  }
+
+  .tool-code {
+    max-height: 240px;
+    padding: 9px 11px;
+    margin: 0;
+    overflow: auto;
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-    font-size: 11.5px;
-    line-height: 1.6;
-    color: #64748b;
+    font-size: 11px;
+    line-height: 1.65;
+    color: #596a86;
     white-space: pre-wrap;
-    border-top: 1px dashed rgb(148 163 184 / 25%);
+    overflow-wrap: anywhere;
+    background: #f8faff;
+    border: 1px solid #eef2f9;
+    border-radius: 8px;
+    scrollbar-width: thin;
+
+    &.error {
+      color: #b44856;
+      background: #fff8f9;
+      border-color: #fbe3e6;
+    }
+  }
+
+  .tool-code-empty {
+    padding: 8px 10px;
+    font-size: 11px;
+    color: #aab4c4;
+    background: #f9fbfe;
+    border: 1px dashed #e7edf8;
+    border-radius: 8px;
+  }
+}
+
+@keyframes tool-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
 

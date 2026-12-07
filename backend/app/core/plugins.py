@@ -204,11 +204,13 @@ async def execute_plugin_tool(
     *,
     kb_dataset_id: str | None = None,
     kb_dataset_name: str | None = None,
+    user_id: str = "",
 ) -> str:
     """执行插件声明的工具：capability 走进程内实现，其余按 request 模板发 HTTP。
 
     kb_dataset_id 来自当前 Preset 绑定的知识库：仅在本次调用内生效，
     未绑定的预设调用 kb_search 会被拒绝。
+    user_id 为当前调用者身份：平台内置工具据此限制只能读取自己的数据。
     """
     spec = next(
         (t for t in (plugin.tools or []) if isinstance(t, dict) and t.get("name") == tool_name),
@@ -223,7 +225,7 @@ async def execute_plugin_tool(
         from .platform_capabilities import dispatch, kb_scope
 
         with kb_scope(kb_dataset_id, kb_dataset_name):
-            return dispatch(capability, args)
+            return dispatch(capability, args, user_id=user_id)
 
     import httpx
 

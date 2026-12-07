@@ -97,6 +97,36 @@
           </ul>
         </section>
 
+        <section v-if="isAdmin" class="ud-section">
+          <header class="ud-section-head">
+            <h4>用户排行</h4>
+            <span class="ud-section-hint">管理员可见全部用户</span>
+          </header>
+          <ul class="ud-rank">
+            <li v-for="u in byUser" :key="u.user">
+              <span class="ud-rank-name" :title="u.user">{{ u.user }}</span>
+              <span class="ud-rank-bar soft"><i :style="{ width: share(u.total_tokens, maxUser) }" /></span>
+              <span class="ud-rank-val">{{ compact(u.total_tokens) }}</span>
+            </li>
+            <li v-if="!byUser.length" class="ud-rank-empty">暂无数据</li>
+          </ul>
+        </section>
+
+        <section v-if="isAdmin" class="ud-section">
+          <header class="ud-section-head">
+            <h4>智能体用量排行</h4>
+            <span class="ud-section-hint">对外 API / 网页嵌入</span>
+          </header>
+          <ul class="ud-rank">
+            <li v-for="a in byAgent" :key="a.agent_id">
+              <span class="ud-rank-name" :title="a.agent">🧩 {{ a.agent }}</span>
+              <span class="ud-rank-bar soft"><i :style="{ width: share(a.total_tokens, maxAgent) }" /></span>
+              <span class="ud-rank-val">{{ compact(a.total_tokens) }}</span>
+            </li>
+            <li v-if="!byAgent.length" class="ud-rank-empty">暂无对外调用</li>
+          </ul>
+        </section>
+
         <section class="ud-section">
           <header class="ud-section-head"><h4>会话排行</h4></header>
           <ul class="ud-rank">
@@ -159,11 +189,16 @@ const total = computed(() => props.stats?.total ?? { ...ZERO })
 const byDay = computed(() => props.stats?.by_day ?? [])
 const byModel = computed(() => props.stats?.by_model ?? [])
 const bySession = computed(() => props.stats?.by_session ?? [])
+const byUser = computed(() => props.stats?.by_user ?? [])
+const byAgent = computed(() => props.stats?.by_agent ?? [])
+const isAdmin = computed(() => props.stats?.is_admin === true)
 const recent = computed(() => props.stats?.recent ?? [])
 const hasData = computed(() => total.value.total_tokens > 0)
 const maxDay = computed(() => Math.max(1, ...byDay.value.map((d) => d.total_tokens)))
 const maxModel = computed(() => Math.max(1, ...byModel.value.map((m) => m.total_tokens)))
 const maxSession = computed(() => Math.max(1, ...bySession.value.map((s) => s.total_tokens)))
+const maxUser = computed(() => Math.max(1, ...byUser.value.map((u) => u.total_tokens)))
+const maxAgent = computed(() => Math.max(1, ...byAgent.value.map((a) => a.total_tokens)))
 const updatedTime = computed(() => {
   const iso = props.stats?.updated_at
   if (!iso) return '--:--'

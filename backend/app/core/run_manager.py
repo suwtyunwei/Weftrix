@@ -14,7 +14,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -23,6 +23,8 @@ from ..models import Message, TraceEvent
 from . import chat_mode_guard
 from .agent_team import (
     agent_teams_plugin_enabled,
+    failover_candidates,
+    failover_policy,
     get_agent_team_config,
     run_team,
     should_activate_team,
@@ -34,6 +36,7 @@ from .dsh_runtime import (
     RuntimeContext,
     builtin_web_in_use,
 )
+from .model_failover import classify_error
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,32 @@ _MAX_KB_CHUNKS = 3
 _MAX_KB_CHUNK_CHARS = 1200
 # RAGFlow 片段用 \u0001 等控制字符充当空格，预览前统一替换
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+# 工具结果里的文件路径：office__* / fs__write_file 都会回传「文件路径：xxx」
+_FILE_PATH_RE = re.compile(r"(?:文件路径|保存路径|已创建文件|已更新文件)[：:]\s*([^\s（(]+)")
+# 会产生可交付文档的工具前缀：命中后自动在回复末尾补预览/下载卡片
+_DOC_TOOL_PREFIXES = ("office__",)
+_DOC_WRITE_TOOLS = {"fs__write_file"}
+# 只有这些扩展名才补「预览 + 下载」卡片，避免脚本等中间文件干扰回复
+_DOC_EXTS = (".docx", ".xlsx", ".pptx", ".pdf", ".md", ".csv", ".txt")
+
+
+def _doc_links_suffix(files: dict[str, dict[str, str]], text: str) -> str:
+    """为已生成文档补 Markdown 链接：前端会渲染成「预览 + 下载」文档卡片。
+
+    模型经常忘记在回复里带下载链接，这里在机制层兜底：只要本轮真实生成了
+    文档，就在回答末尾附上链接，保证用户始终能在线预览并下载。
+    """
+    if not files:
+        return ""
+    lines = [
+        f"- [下载 {meta['name']}]({meta['url']})"
+        for rel, meta in files.items()
+        if meta.get("url") and meta["url"] not in (text or "")
+    ]
+    if not lines:
+        return ""
+    return "\n\n**生成的文件（支持在线预览与下载）**\n" + "\n".join(lines)
 
 
 def _llm_failure_detail(result: RunResult) -> str:
@@ -103,6 +132,100 @@ def _llm_error_hint(detail: str) -> str:
             "同时请检查模型服务状态与端点配置。"
         )
     return "请检查模型服务状态与端点配置，稍后重试，或在顶部切换其他模型。"
+
+
+async def _run_single_with_failover(
+    db: Session,
+    state: Any,
+    context: RuntimeContext,
+    blocks: list[ContentBlock],
+    emit: Callable[[str, dict[str, Any]], None],
+    config: Any,
+    *,
+    error_getter: Callable[[], dict[str, Any] | None] | None = None,
+) -> tuple[Any, RunResult]:
+    """单 Agent 运行：主模型失败且未产生副作用时，按配置切换备用模型。
+
+    返回（实际使用的模型参数, 运行结果）。未启用故障切换时行为与 0.1.0 一致。
+    """
+    from .model_failover import Candidate
+
+    policy = failover_policy(config)
+    candidates: list[Any] = []
+    if policy.enabled:
+        try:
+            candidates = failover_candidates(db, config, context.model_params)
+        except Exception:  # noqa: BLE001 - 读取备用模型失败时退化为单模型
+            logger.exception("读取备用模型失败，使用单模型运行")
+    if not candidates:
+        candidates = [Candidate(params=context.model_params, label="主模型")]
+
+    used = context.model_params
+    result: RunResult | None = None
+    for idx, cand in enumerate(candidates):
+        if idx > 0:
+            # 换模型重跑前清空已流出的半截正文
+            emit("message/reset", {})
+        used = cand.params
+        attempt_context = (
+            context
+            if cand.params is context.model_params
+            else replace(context, model_params=cand.params)
+        )
+        # 注入取消事件：运行时流式 chunk 间会检查，提前返回 interrupted
+        attempt_context.cancel_event = state.cancel_event
+        start_len = len(state.buffer)
+        result = await DshRuntime(attempt_context).run(
+            state.session_id, blocks, on_event=emit
+        )
+        if result.finish_reason != "error":
+            if idx > 0:
+                emit(
+                    "model/selected",
+                    {
+                        "model": used.model,
+                        "provider": used.provider,
+                        "switched": True,
+                        "attempt": idx + 1,
+                    },
+                )
+            return used, result
+
+        detail = _llm_failure_detail(result)
+        if not detail and error_getter is not None:
+            detail = str((error_getter() or {}).get("message") or "")
+        verdict = classify_error(detail)
+        # 已经产生工具调用（可能有副作用）时不再整体重跑，避免重复执行
+        side_effect = any(
+            isinstance(event, dict) and event.get("event_type") == "tool/call"
+            for event in state.buffer[start_len:]
+        )
+        if side_effect:
+            logger.warning("模型 %s 调用失败但已产生工具调用，跳过故障切换", used.model)
+            break
+        if idx >= len(candidates) - 1:
+            break
+        nxt = candidates[idx + 1]
+        emit(
+            "model/failover",
+            {
+                "from_model": used.model,
+                "from_provider": used.provider,
+                "to_model": nxt.params.model,
+                "to_provider": nxt.params.provider,
+                "to_label": nxt.label,
+                "kind": verdict.kind,
+                "retryable": verdict.retryable,
+                "reason": verdict.message,
+            },
+        )
+        logger.warning(
+            "模型 %s 调用失败（%s），切换备用模型 %s",
+            used.model,
+            verdict.kind,
+            nxt.params.model,
+        )
+    return used, result  # type: ignore[return-value]
 
 
 def _merge_kb_sources(collected: list[dict[str, Any]], raw: Any) -> None:
@@ -530,6 +653,8 @@ class RunManager:
         persisted = False
         # 本轮知识库检索命中的来源文档：随 tool/result 事件收集，最终随助手消息落库
         kb_sources: list[dict[str, Any]] = []
+        # 本轮真实生成的文档（相对路径 → 元信息）：用于在回复末尾补预览/下载链接
+        produced_files: dict[str, dict[str, str]] = {}
 
         def emit(event_type: str, payload: dict[str, Any]) -> None:
             """事件入口：递增 seq → 持久化 → 广播。"""
@@ -540,6 +665,25 @@ class RunManager:
                 # 预设关闭「输出来源引用」时不收集来源，回答不展示出处标注
                 if context.citation_enabled and "kb_search" in str(payload.get("tool") or ""):
                     _merge_kb_sources(kb_sources, payload.get("content"))
+            # 文档类工具成功：记录相对路径，稍后自动补预览/下载链接。
+            # 单 Agent 走 tool/result；多 Agent 成员的同类结果被包装为 agent/tool。
+            is_doc_result = (
+                event_type == "tool/result"
+                or (event_type == "agent/tool" and payload.get("phase") == "result")
+            )
+            if is_doc_result and not payload.get("is_error"):
+                tool_name = str(payload.get("tool") or "")
+                if tool_name.startswith(_DOC_TOOL_PREFIXES) or tool_name in _DOC_WRITE_TOOLS:
+                    match = _FILE_PATH_RE.search(str(payload.get("content") or ""))
+                    if match:
+                        rel = match.group(1).strip().strip("`")
+                        if rel and rel.lower().endswith(_DOC_EXTS) and rel not in produced_files:
+                            from .workspace_tools import download_url
+
+                            produced_files[rel] = {
+                                "name": rel.rsplit("/", 1)[-1],
+                                "url": download_url(state.session_id, rel),
+                            }
             if event_type == "turn/usage":
                 for key in usage_totals:
                     usage_totals[key] += int(payload.get(key) or 0)
@@ -622,6 +766,23 @@ class RunManager:
                     "provider": context.model_params.provider,
                     # 本轮注入的长期记忆条数（0=记忆关闭或无相关记忆）
                     "memory_injected": context.memory_injected,
+                    # 白盒化：本轮实际注入的记忆条目，前端据此展示「记忆已应用」抽屉
+                    "memory_items": list(context.memory_items),
+                    # 检索调试：召回评分、Token 消耗、未注入原因（Memory Center 使用）
+                    "memory_debug": getattr(context, "memory_debug", {}) or {},
+                },
+            )
+            # 多轮任务连续性白盒事件：记录本轮意图判定与注入的任务上下文规模，
+            # 供前端排查 / 自动化测试核对（不改变 SSE 既有事件语义）。
+            emit(
+                "context/task",
+                {
+                    "intent": getattr(context, "followup_intent", "unknown"),
+                    "needs_clarify": bool(getattr(context, "needs_clarify", False)),
+                    "reuse_tool_results": bool(getattr(context, "reuse_tool_results", True)),
+                    "task_steps": int(getattr(context, "task_step_count", 0) or 0),
+                    "artifacts": int(getattr(context, "artifact_count", 0) or 0),
+                    "task_prompt_chars": len(getattr(context, "task_prompt", "") or ""),
                 },
             )
             # Chat 模式：由内置插件能力（chat-mode-guard）让智能体自己判断
@@ -679,6 +840,7 @@ class RunManager:
                     _merge_kb_sources(kb_sources, json.dumps(kb_prefetch_hits, ensure_ascii=False))
 
             team_state: dict[str, Any] | None = None
+            used_params = context.model_params
             if mode_suggestion:
                 result = RunResult(
                     session_id=state.session_id,
@@ -708,11 +870,24 @@ class RunManager:
                     emit("team_fallback", {"message": str(exc)})
                     team_active = False
             if not mode_suggestion and not team_active:
-                runtime = DshRuntime(context)
-                # 注入取消事件：运行时流式 chunk 间会检查，提前返回 interrupted
-                context.cancel_event = state.cancel_event
-                result = await runtime.run(state.session_id, blocks, on_event=emit)
+                # 单 Agent 也走主备模型：可恢复错误 / 鉴权失败自动切换备用模型
+                used_params, result = await _run_single_with_failover(
+                    db,
+                    state,
+                    context,
+                    blocks,
+                    emit,
+                    team_cfg,
+                    error_getter=lambda: error_payload,
+                )
             state.result = result
+            # 文档生成兜底：模型经常忘记输出下载链接，这里在机制层补一段
+            # 「预览 + 下载」卡片（前端把该链接渲染成文档卡片），并实时下发。
+            if result.finish_reason != "error":
+                suffix = _doc_links_suffix(produced_files, result.final_response)
+                if suffix:
+                    result.final_response = f"{result.final_response.rstrip()}{suffix}"
+                    emit("message/delta", {"text": suffix})
             # 整轮回复耗时（含推理/工具调用），随消息落库并下发 run/end
             duration_ms = int((time.perf_counter() - started_at) * 1000)
 
@@ -752,8 +927,8 @@ class RunManager:
             error_block: dict[str, Any] | None = None
             if result.finish_reason == "error":
                 summary = (
-                    f"模型调用失败（{context.model_params.provider} · "
-                    f"{context.model_params.model}）"
+                    f"模型调用失败（{used_params.provider} · "
+                    f"{used_params.model}）"
                 )
                 detail = str(
                     _llm_failure_detail(result)
@@ -790,8 +965,8 @@ class RunManager:
                         "message": error_block["text"],
                         "detail": error_block["detail"],
                         "hint": error_block["hint"],
-                        "model": context.model_params.model,
-                        "provider": context.model_params.provider,
+                        "model": used_params.model,
+                        "provider": used_params.provider,
                         "auto_routed": context.auto_routed,
                     },
                 )

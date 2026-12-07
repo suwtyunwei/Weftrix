@@ -24,9 +24,18 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from ..models import AgentTeamConfig, AgentTeamRun, ModelConfig
+from ..models import AgentTeamConfig, AgentTeamRun, ModelConfig, Preset
+from . import model_routing
 from .dsh_runtime import ContentBlock, EventCallback, ModelParams, RuntimeContext
 from .local_runtime import LocalHarnessRuntime
+from .model_failover import (
+    Candidate,
+    ErrorVerdict,
+    FailoverPolicy,
+    build_candidates as _build_failover_candidates,
+    params_from_model_config,
+    run_with_failover,
+)
 from .workspace_tools import workspace_display
 
 logger = logging.getLogger(__name__)
@@ -69,7 +78,13 @@ _STAGE_GUIDANCE: dict[str, str] = {
 # ------------------------------------------------------------------ 数据结构
 @dataclass
 class TeamMember:
-    """一名团队成员（子 Agent）。"""
+    """一名团队成员（子 Agent）。
+
+    model_mode 决定该成员使用的模型：
+    - inherit：继承团队模型（0.1.0 默认行为，天然兼容历史配置）；
+    - explicit：使用 model_config_id 指定的独立模型；
+    - route：按团队路由策略为本任务动态选择模型。
+    """
 
     name: str
     role: str = ""
@@ -78,6 +93,13 @@ class TeamMember:
     task_id: str | None = None
     output: str = ""
     model: str = ""
+    model_mode: str = "inherit"
+    model_config_id: str = ""
+    model_reason: str = ""
+    # 复用已有 Agent Preset：成员执行时应用该预设的提示词 / 技能 / MCP / 插件
+    preset_id: str = ""
+    # 本成员任务执行过程中的模型故障切换轨迹
+    failover: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -154,11 +176,24 @@ def set_agent_team_enabled(db: Session, enabled: bool) -> None:
     cfg.enabled = bool(enabled)
 
 
-def normalize_roles(raw: Any) -> list[dict[str, str]]:
-    """把角色输入规范化为 [{name, role, description}]，去空、去重、限 8 条。"""
+_MODEL_MODES = ("inherit", "explicit", "route")
+
+
+def _normalize_model_mode(value: Any) -> str:
+    mode = str(value or "").strip().lower()
+    return mode if mode in _MODEL_MODES else "inherit"
+
+
+def normalize_roles(raw: Any) -> list[dict[str, Any]]:
+    """把角色输入规范化为 [{name, role, description, model_mode, model_config_id, preset_id}]。
+
+    旧版本角色只有 name/role/description，缺失的 model_mode 默认 inherit，
+    model_config_id 默认空，保持 0.1.0 配置兼容；preset_id 为 0.1.1 新增，
+    旧数据缺失时按未绑定 Preset 处理。
+    """
     if not isinstance(raw, list):
         return []
-    result: list[dict[str, str]] = []
+    result: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw[:8]:
         if hasattr(item, "model_dump"):
@@ -176,13 +211,25 @@ def normalize_roles(raw: Any) -> list[dict[str, str]]:
         seen.add(name)
         role = str(item.get("role") or "").strip()[:64]
         description = str(item.get("description") or "").strip()[:256] or role
-        result.append({"name": name, "role": role, "description": description})
+        model_mode = _normalize_model_mode(item.get("model_mode"))
+        model_config_id = str(item.get("model_config_id") or "").strip()[:32]
+        preset_id = str(item.get("preset_id") or "").strip()[:32]
+        result.append(
+            {
+                "name": name,
+                "role": role,
+                "description": description,
+                "model_mode": model_mode,
+                "model_config_id": model_config_id or None,
+                "preset_id": preset_id or None,
+            }
+        )
     return result
 
 
-def config_roles(config: AgentTeamConfig, *, limit: int | None = None) -> list[dict[str, str]]:
+def config_roles(config: AgentTeamConfig, *, limit: int | None = None) -> list[dict[str, Any]]:
     """配置角色（空则内置默认），并按团队规模裁剪。"""
-    roles = normalize_roles(config.roles) or [dict(r) for r in DEFAULT_ROLES]
+    roles = normalize_roles(config.roles) or [dict(role) for role in DEFAULT_ROLES]
     cap = limit if limit is not None else max(2, int(config.max_members or 4))
     return roles[: max(1, cap)]
 
@@ -197,27 +244,177 @@ def quality_gate_enabled(config: AgentTeamConfig) -> bool:
     return True if value is None else bool(value)
 
 
-def reserve_member_params(config: AgentTeamConfig, context: RuntimeContext) -> ModelParams:
-    """成员模型：配置指定且有效时用该 ModelConfig，否则跟随会话模型。"""
-    model_id = (config.member_model_config_id or "").strip()
-    if not model_id or context.session_factory is None:
-        return context.model_params
+def _role_binding(config: AgentTeamConfig, name: str) -> tuple[str, str, str]:
+    """按角色名回查配置里的模型模式、模型 id 与绑定的 Preset id。"""
+    for role in normalize_roles(config.roles):
+        if role["name"] == name:
+            return (
+                str(role.get("model_mode") or "inherit"),
+                str(role.get("model_config_id") or ""),
+                str(role.get("preset_id") or ""),
+            )
+    return "inherit", "", ""
+
+
+def _params_from_id(session_factory: Any, model_id: str) -> ModelParams | None:
+    """按 model_configs.id 读取模型参数；不存在或读取失败返回 None。"""
+    model_id = (model_id or "").strip()
+    if not model_id or session_factory is None:
+        return None
     try:
-        with context.session_factory() as db:
+        with session_factory() as db:
             cfg = db.get(ModelConfig, model_id)
             if cfg is None:
-                return context.model_params
-            return ModelParams(
-                provider=cfg.provider,
-                model=cfg.model,
-                base_url=cfg.base_url,
-                api_key=cfg.api_key,
-                reasoning_effort=cfg.reasoning_effort,
-                max_tokens=cfg.max_tokens,
-            )
-    except Exception:  # 配置读取失败不应阻断对话
-        logger.exception("读取成员模型配置失败，回退会话模型")
+                return None
+            return params_from_model_config(cfg)
+    except Exception:  # noqa: BLE001 - 配置读取失败不应阻断对话
+        logger.exception("读取模型配置失败: %s", model_id)
+        return None
+
+
+def team_member_params(config: AgentTeamConfig, context: RuntimeContext) -> ModelParams:
+    """团队模型：配置指定且有效时用该 ModelConfig，否则跟随会话模型。"""
+    model_id = (config.member_model_config_id or "").strip()
+    if not model_id:
         return context.model_params
+    return _params_from_id(context.session_factory, model_id) or context.model_params
+
+
+def reserve_member_params(config: AgentTeamConfig, context: RuntimeContext) -> ModelParams:
+    """0.1.0 兼容入口：等价于 team_member_params。"""
+    return team_member_params(config, context)
+
+
+def _route_params(
+    config: AgentTeamConfig,
+    context: RuntimeContext,
+    member: TeamMember,
+    task: TeamTask,
+) -> tuple[ModelParams | None, str]:
+    """按团队路由策略为当前任务选模型，返回（参数, 原因）。"""
+    if context.session_factory is None:
+        return None, "缺少模型配置会话，无法路由"
+    strategy = (getattr(config, "routing_strategy", "quality") or "quality").strip()
+    task_text = "\n".join(
+        part
+        for part in (member.role, member.description, task.subject, task.stage, task.id)
+        if part
+    )
+    try:
+        with context.session_factory() as db:
+            decision = model_routing.route(db, task_text, strategy)
+            if decision.model is None:
+                return None, decision.reason
+            return params_from_model_config(decision.model), decision.reason
+    except Exception as exc:  # noqa: BLE001 - 路由失败回退团队模型
+        logger.exception("任务级模型路由失败")
+        return None, f"路由失败：{exc}"
+
+
+def resolve_member_params(
+    config: AgentTeamConfig,
+    member: TeamMember,
+    task: TeamTask,
+    context: RuntimeContext,
+) -> tuple[ModelParams, str, str]:
+    """解析单个成员本次任务使用的模型，返回（参数, 模式, 选择原因）。"""
+    mode = _normalize_model_mode(member.model_mode)
+    if mode == "route":
+        params, reason = _route_params(config, context, member, task)
+        if params is not None:
+            return params, "route", reason
+        return (
+            team_member_params(config, context),
+            "inherit",
+            f"智能路由不可用（{reason}），已回退团队模型",
+        )
+    if mode == "explicit":
+        params = _params_from_id(context.session_factory, member.model_config_id)
+        if params is not None:
+            label = member.model_config_id or params.model
+            return params, "explicit", f"独立指定模型（{label}）"
+        return (
+            team_member_params(config, context),
+            "inherit",
+            "独立指定的模型配置不可用，已回退团队模型",
+        )
+    return team_member_params(config, context), "inherit", "继承团队模型"
+
+
+def preview_member_model(
+    db: Session, config: AgentTeamConfig, member: TeamMember, goal: str
+) -> dict[str, str]:
+    """编排预览用：返回成员预计使用的模型与模式（不执行、不落库）。"""
+    mode = _normalize_model_mode(member.model_mode)
+    if mode == "explicit" and member.model_config_id:
+        cfg = db.get(ModelConfig, member.model_config_id)
+        if cfg is not None:
+            return {
+                "model": cfg.model,
+                "model_name": cfg.name,
+                "model_mode": "explicit",
+                "model_reason": f"独立指定模型（{cfg.name}）",
+            }
+    elif mode == "route":
+        strategy = (getattr(config, "routing_strategy", "quality") or "quality").strip()
+        decision = model_routing.route(
+            db, f"{member.role}\n{member.description}\n{goal}", strategy
+        )
+        if decision.model is not None:
+            return {
+                "model": decision.model.model,
+                "model_name": decision.model.name,
+                "model_mode": "route",
+                "model_reason": decision.reason,
+            }
+    cfg = (
+        db.get(ModelConfig, config.member_model_config_id)
+        if (config.member_model_config_id or "").strip()
+        else None
+    )
+    if cfg is not None:
+        return {
+            "model": cfg.model,
+            "model_name": cfg.name,
+            "model_mode": "inherit",
+            "model_reason": f"继承团队模型（{cfg.name}）",
+        }
+    return {
+        "model": "",
+        "model_name": "",
+        "model_mode": "inherit",
+        "model_reason": "继承团队模型（跟随会话模型）",
+    }
+
+
+def failover_policy(config: AgentTeamConfig) -> FailoverPolicy:
+    """读取团队模型故障切换策略（旧配置默认关闭）。"""
+    return FailoverPolicy.from_config(config)
+
+
+def failover_candidates(
+    db: Session,
+    config: AgentTeamConfig,
+    primary: ModelParams,
+    *,
+    primary_label: str = "主模型",
+) -> list[Candidate]:
+    """主模型 + 备用模型候选列表；未启用切换时只返回主模型。"""
+    return _build_failover_candidates(
+        db,
+        failover_policy(config),
+        primary,
+        primary_label=primary_label,
+    )
+
+
+def _member_failover_classifier(exc: BaseException) -> ErrorVerdict:
+    """成员任务超时来自任务级 wait_for，重试同一慢模型无意义，直接切换备用。"""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return ErrorVerdict(False, "timeout", "任务执行超时，切换备用模型")
+    from .model_failover import classify_error
+
+    return classify_error(exc)
 
 
 def should_activate_team(
@@ -270,6 +467,9 @@ def build_template_plan(config: AgentTeamConfig, goal: str, *, fast: bool = Fals
             name=role["name"],
             role=role.get("role") or "",
             description=role.get("description") or "",
+            model_mode=str(role.get("model_mode") or "inherit"),
+            model_config_id=str(role.get("model_config_id") or ""),
+            preset_id=str(role.get("preset_id") or ""),
         )
         for role in roles
     ]
@@ -397,7 +597,17 @@ def parse_model_plan(text: str, config: AgentTeamConfig) -> TeamPlan:
         description = (
             str(item.get("focus") or item.get("description") or role).strip()[:256]
         )
-        members.append(TeamMember(name=name, role=role, description=description))
+        model_mode, model_config_id, preset_id = _role_binding(config, name)
+        members.append(
+            TeamMember(
+                name=name,
+                role=role,
+                description=description,
+                model_mode=model_mode,
+                model_config_id=model_config_id,
+                preset_id=preset_id,
+            )
+        )
     if not members:
         raise ValueError("规划至少需要 1 名成员")
 
@@ -543,6 +753,11 @@ def _member_dict(member: TeamMember) -> dict[str, Any]:
         "task_id": member.task_id,
         "output": _clip(member.output, MEMBER_OUTPUT_LIMIT),
         "model": member.model,
+        "model_mode": member.model_mode,
+        "model_config_id": member.model_config_id,
+        "model_reason": member.model_reason,
+        "preset_id": member.preset_id,
+        "failover": list(member.failover),
     }
 
 
@@ -577,6 +792,9 @@ def build_team_state(
     duration_ms: int | None = None,
     verdict: str = "",
     gate_failures: list[str] | None = None,
+    captain_model: str = "",
+    routing_strategy: str = "",
+    failover_enabled: bool = False,
 ) -> dict[str, Any]:
     """构造前端/持久化共用的团队快照。"""
     if phase in ("planning", "executing", "synthesizing"):
@@ -585,6 +803,11 @@ def build_team_state(
         status = "completed"
     else:
         status = "failed"
+    # 汇总成员级的故障切换轨迹，执行详情可直接渲染时间线
+    failover_trace: list[dict[str, Any]] = []
+    for member in members:
+        for entry in member.failover:
+            failover_trace.append({**entry, "member": member.name})
     return {
         "team_id": team_id,
         "run_id": run_id,
@@ -598,6 +821,11 @@ def build_team_state(
         # 质量门禁结论：pass / fail / 空（未启用或未产生门禁任务）
         "verdict": verdict,
         "gate_failures": list(gate_failures or []),
+        # 队长汇总使用的模型、路由策略与故障切换开关（0.1.1 执行详情展示）
+        "captain_model": captain_model,
+        "routing_strategy": routing_strategy,
+        "failover_enabled": bool(failover_enabled),
+        "failover_trace": failover_trace,
         "members": [_member_dict(m) for m in members],
         "tasks": [_task_dict(t) for t in tasks],
         "started_at": started_at,
@@ -745,7 +973,68 @@ def _member_prompt(
 _MEMBER_DELTA_FLUSH_CHARS = 48
 
 
-def _wrap_member_emit(member: TeamMember, emit: EventCallback) -> EventCallback:
+def _member_preset_overrides(context: RuntimeContext, member: TeamMember) -> dict[str, Any]:
+    """角色绑定了 Agent Preset 时，按该预设装配成员的提示词与工具范围。
+
+    复用 runtime_context 的装配规则：预设系统提示词 + 绑定技能 + MCP 白名单
+    + 插件指令/声明式工具 + 内置工具范围 + 知识库绑定。预设不存在或读取失败
+    时返回空 dict，成员回退会话上下文，不阻断协作流程。
+    """
+    preset_id = (member.preset_id or "").strip()
+    if not preset_id or context.session_factory is None:
+        return {}
+    # 局部导入避免顶层循环依赖：mcp_registry/plugins/skills 均为叶子模块
+    from .mcp_registry import allowed_mcp_servers, load_patches_for_preset
+    from .plugins import (
+        allowed_plugins,
+        assemble_builtin_tool_specs,
+        build_prompt_fragment,
+        build_tool_specs,
+    )
+    from .skills import bound_skills, build_skill_fragment
+
+    try:
+        with context.session_factory() as db:
+            preset = db.get(Preset, preset_id)
+            if preset is None:
+                return {}
+            allowed_plugin_list = allowed_plugins(db, preset)
+            system_prompt = preset.system_prompt or ""
+            skill_fragment = build_skill_fragment(bound_skills(db, preset))
+            if skill_fragment:
+                system_prompt = f"{system_prompt.rstrip()}{skill_fragment}".strip()
+            if preset.kb_dataset_id:
+                scope_name = preset.kb_dataset_name or preset.kb_dataset_id
+                system_prompt = (
+                    f"{system_prompt}\n\n【知识库范围】当前预设仅绑定知识库「{scope_name}」，"
+                    "kb_search 只能在该知识库内检索。"
+                ).strip()
+            return {
+                "system_prompt": system_prompt,
+                "patches": load_patches_for_preset(db, preset),
+                "mcp_server_names": tuple(s.name for s in allowed_mcp_servers(db, preset)),
+                "plugin_prompt": build_prompt_fragment(allowed_plugin_list),
+                "plugin_tools": build_tool_specs(allowed_plugin_list),
+                "builtin_tool_specs": assemble_builtin_tool_specs(db, preset),
+                "kb_dataset_id": preset.kb_dataset_id,
+                "kb_dataset_name": preset.kb_dataset_name,
+                "citation_enabled": preset.citation_enabled,
+            }
+    except Exception:  # noqa: BLE001 - Preset 装配失败不应阻断团队执行
+        logger.exception("应用成员 Preset 失败: %s", preset_id)
+        return {}
+
+
+@dataclass
+class _ToolGuard:
+    """副作用守卫：记录本轮是否已发起工具调用，避免故障切换时重复执行。"""
+
+    called: bool = False
+
+
+def _wrap_member_emit(
+    member: TeamMember, emit: EventCallback, guard: _ToolGuard | None = None
+) -> EventCallback:
     """成员事件适配：流式文本与工具事件打上成员标记，避免污染主气泡。"""
 
     pending = {"content": "", "reasoning": ""}
@@ -769,6 +1058,8 @@ def _wrap_member_emit(member: TeamMember, emit: EventCallback) -> EventCallback:
         # 任何非增量事件前先刷新，保证文本与工具调用的先后顺序
         flush()
         if event_type == "tool/call":
+            if guard is not None:
+                guard.called = True
             emit("agent/tool", {"member": member.name, "phase": "call", **payload})
             return
         if event_type == "tool/result":
@@ -798,15 +1089,22 @@ async def _run_member_task(
     session_id: str,
     emit: EventCallback,
     blocks: list[ContentBlock] | None = None,
+    guard: _ToolGuard | None = None,
 ) -> str:
     """执行单个成员任务，返回成员最终文本。"""
+    # 角色绑定 Preset 时按预设装配提示词与工具范围；未绑定时沿用会话上下文
+    preset_overrides = _member_preset_overrides(context, member)
+    base_prompt = preset_overrides.pop("system_prompt", None)
+    if base_prompt is None:
+        base_prompt = context.system_prompt or "你是一个专业的智能助手。"
     member_context = replace(
         context,
         model_params=member_params,
         # 成员与主会话共用工作区，成员产出的文件对队长和用户可见
         workspace_dir=workspace_display(session_id, context.workspace_dir),
+        **preset_overrides,
         system_prompt=(
-            (context.system_prompt or "你是一个专业的智能助手。")
+            base_prompt
             + f"\n\n【团队协作角色】你是多 Agent 团队中的成员「{member.name}」，"
             f"职责：{member.role or '执行成员'}。队长负责最终汇总；"
             "你只需完成分配给你的任务，并直接输出结果。"
@@ -830,7 +1128,7 @@ async def _run_member_task(
         if isinstance(block, dict) and block.get("type") == "image"
     ]
     runtime = LocalHarnessRuntime(member_context)
-    member_emit = _wrap_member_emit(member, emit)
+    member_emit = _wrap_member_emit(member, emit, guard)
     try:
         result = await runtime.run(
             f"{session_id}:team:{member.name}",
@@ -854,18 +1152,24 @@ async def _execute_tasks(
     goal: str,
     context: RuntimeContext,
     config: AgentTeamConfig,
-    member_params: ModelParams,
     session_id: str,
     emit: EventCallback,
     snapshot: Any,
     blocks: list[ContentBlock] | None = None,
 ) -> None:
-    """按依赖拓扑并发执行任务；失败重试一次，失败依赖向下游传播 skip。"""
+    """按依赖拓扑并发执行任务。
+
+    每个任务在启动时解析所属成员的模型（继承 / 独立 / 智能路由），
+    失败按故障切换策略重试或切换备用模型；失败依赖向下游传播 skip。
+    """
     members_by_name = {member.name: member for member in plan.members}
     tasks_by_id = {task.id: task for task in plan.tasks}
     done_events = {task.id: asyncio.Event() for task in plan.tasks}
     semaphore = asyncio.Semaphore(max(1, int(config.max_parallel or 1)))
     timeout_s = max(1, int(config.task_timeout_s or 300))
+    policy = failover_policy(config)
+    # 显式配置了更短的故障切换超时时以其为准，避免慢模型一直占用并发名额
+    attempt_timeout = float(policy.timeout_s or timeout_s)
 
     async def _run_task(task: TeamTask) -> None:
         try:
@@ -895,6 +1199,13 @@ async def _execute_tasks(
                 return
 
             member = members_by_name.get(task.assignee) or plan.members[0]
+            # 任务级模型解析：同一团队内不同成员可以使用不同 Provider / 模型
+            member_params, model_mode, model_reason = resolve_member_params(
+                config, member, task, context
+            )
+            member.model = member_params.model
+            member.model_mode = model_mode
+            member.model_reason = model_reason
             async with semaphore:
                 task.status = "in_progress"
                 task.started_at = time.perf_counter()
@@ -908,51 +1219,76 @@ async def _execute_tasks(
                     "agent/status",
                     {"member": member.name, "status": "working", "task_id": task.id},
                 )
+                emit(
+                    "agent/model",
+                    {
+                        "member": member.name,
+                        "task_id": task.id,
+                        "model": member_params.model,
+                        "provider": member_params.provider,
+                        "model_mode": model_mode,
+                        "reason": model_reason,
+                    },
+                )
                 snapshot()
+
+                guard = _ToolGuard()
+                candidates: list[Candidate] = [
+                    Candidate(params=member_params, label=member.model or "主模型", role="primary")
+                ]
+                if policy.enabled and context.session_factory is not None:
+                    try:
+                        with context.session_factory() as mdb:
+                            candidates = failover_candidates(
+                                mdb, config, member_params, primary_label=member.model or "主模型"
+                            )
+                    except Exception:  # noqa: BLE001 - 备用模型读取失败不影响主流程
+                        logger.exception("读取备用模型配置失败，仅使用主模型")
+
+                async def _attempt(cand: Candidate) -> str:
+                    return await _run_member_task(
+                        member=member,
+                        task=task,
+                        goal=goal,
+                        tasks_by_id=tasks_by_id,
+                        context=context,
+                        member_params=cand.params,
+                        session_id=session_id,
+                        emit=emit,
+                        blocks=blocks,
+                        guard=guard,
+                    )
 
                 last_exc: Exception | None = None
                 result_text = ""
-                for attempt in range(2):
-                    try:
-                        result_text = await asyncio.wait_for(
-                            _run_member_task(
-                                member=member,
-                                task=task,
-                                goal=goal,
-                                tasks_by_id=tasks_by_id,
-                                context=context,
-                                member_params=member_params,
-                                session_id=session_id,
-                                emit=emit,
-                                blocks=blocks,
-                            ),
-                            timeout=timeout_s,
-                        )
-                        last_exc = None
-                        break
-                    except TimeoutError:
-                        # 超时通常是模型/端点本身较慢，重试只会白等一个完整超时周期，直接失败
-                        last_exc = RuntimeError(f"任务执行超时（{timeout_s} 秒）")
-                        break
-                    except Exception as exc:  # noqa: BLE001 - 成员失败必须显性记录
-                        last_exc = exc
-                        if attempt == 0:
-                            emit(
-                                "agent/status",
-                                {
-                                    "member": member.name,
-                                    "status": "working",
-                                    "task_id": task.id,
-                                    "message": "执行失败，正在重试（1/2）",
-                                },
-                            )
-                            await asyncio.sleep(0.3)
+                try:
+                    result_text, used_cand, trace = await run_with_failover(
+                        _attempt,
+                        candidates,
+                        policy,
+                        on_event=lambda event, payload: emit(
+                            event, {"member": member.name, "task_id": task.id, **payload}
+                        ),
+                        guard=lambda: guard.called,
+                        classify=_member_failover_classifier,
+                        attempt_timeout=attempt_timeout,
+                    )
+                    if trace:
+                        member.failover.extend(trace)
+                        member.model = used_cand.params.model
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 成员失败必须显性记录
+                    last_exc = exc
 
                 elapsed = int((time.perf_counter() - (task.started_at or time.perf_counter())) * 1000)
                 task.duration_ms = elapsed
                 if last_exc is not None:
                     task.status = "failed"
-                    task.error = _clip(str(last_exc) or type(last_exc).__name__, 300)
+                    if isinstance(last_exc, (asyncio.TimeoutError, TimeoutError)):
+                        task.error = f"任务执行超时（{int(attempt_timeout)} 秒）"
+                    else:
+                        task.error = _clip(str(last_exc) or type(last_exc).__name__, 300)
                     member.status = "error"
                     member.output = task.error
                     emit(
@@ -1126,15 +1462,21 @@ async def _synthesize(
     goal: str,
     tasks: list[TeamTask],
     context: RuntimeContext,
+    config: AgentTeamConfig,
     session_id: str,
     emit: EventCallback,
     timeout_s: int = 300,
     verdict: str = "",
     gate_failures: list[str] | None = None,
-) -> tuple[str, str, str]:
-    """队长汇总流式输出到主气泡；失败时拼接成员结果兜底。"""
-    captain_context = replace(
+) -> tuple[str, str, str, str]:
+    """队长汇总流式输出到主气泡；失败按故障切换策略换模型，最终仍失败则拼接兜底。
+
+    返回（正文, 推理, 结束原因, 队长实际使用的模型名）。
+    """
+    captain_params = team_member_params(config, context)
+    base_context = replace(
         context,
+        model_params=captain_params,
         # 队长读取与成员相同的主会话工作区
         workspace_dir=workspace_display(session_id, context.workspace_dir),
         system_prompt=(
@@ -1148,28 +1490,63 @@ async def _synthesize(
         plugin_tools=(),
         access_mode="readonly",
     )
-    runtime = LocalHarnessRuntime(captain_context)
-    try:
-        result = await asyncio.wait_for(
-            runtime.run(
+    policy = failover_policy(config)
+    candidates: list[Candidate] = [
+        Candidate(params=captain_params, label="队长模型", role="primary")
+    ]
+    if policy.enabled and context.session_factory is not None:
+        try:
+            with context.session_factory() as db:
+                candidates = failover_candidates(
+                    db, config, captain_params, primary_label="队长模型"
+                )
+        except Exception:  # noqa: BLE001 - 备用模型读取失败不影响汇总
+            logger.exception("读取队长备用模型失败，仅使用主模型")
+
+    prompt = _synthesis_prompt(goal, tasks, verdict, gate_failures)
+    attempt_seq = {"n": 0}
+
+    async def _attempt(cand: Candidate) -> Any:
+        # 切换模型重试前清空已流出的半截正文，避免与新一轮内容叠加
+        if attempt_seq["n"]:
+            emit("message/reset", {})
+        attempt_seq["n"] += 1
+        attempt_context = replace(base_context, model_params=cand.params)
+        runtime = LocalHarnessRuntime(attempt_context)
+        try:
+            result = await runtime.run(
                 f"{session_id}:team:captain",
-                [{"type": "text", "text": _synthesis_prompt(goal, tasks, verdict, gate_failures)}],
+                [{"type": "text", "text": prompt}],
                 on_event=emit,
-            ),
-            timeout=max(60, timeout_s),
+            )
+        finally:
+            await runtime.close()
+        if result.finish_reason == "error" or not result.final_response.strip():
+            raise RuntimeError("队长汇总未产出有效回答")
+        return result
+
+    try:
+        result, used, _trace = await run_with_failover(
+            _attempt,
+            candidates,
+            policy,
+            on_event=lambda event, payload: emit(event, payload),
+            classify=_member_failover_classifier,
+            attempt_timeout=float(max(60, timeout_s)),
         )
-        if result.finish_reason != "error" and result.final_response.strip():
-            return result.final_response, result.reasoning, result.finish_reason or "completed"
-        raise RuntimeError("队长汇总未产出有效回答")
+        return (
+            result.final_response,
+            result.reasoning,
+            result.finish_reason or "completed",
+            used.params.model,
+        )
     except Exception as exc:  # noqa: BLE001 - 汇总失败必须兜底
         logger.warning("队长汇总失败，使用拼接兜底: %s", exc)
         text = _fallback_summary(goal, tasks)
         # 汇总可能已流出部分内容，先清空正文再输出兜底结果，避免重复
         emit("message/reset", {})
         _emit_text(emit, text)
-        return text, "", "completed"
-    finally:
-        await runtime.close()
+        return text, "", "completed", captain_params.model
 
 
 # ------------------------------------------------------------------ 对外入口
@@ -1196,9 +1573,13 @@ async def run_team(
     emit("team/status", {"phase": "planning"})
 
     plan, warning = await plan_team(goal, config, context.model_params)
-    member_params = reserve_member_params(config, context)
+    team_params = team_member_params(config, context)
+    # 规划阶段先展示团队模型；任务执行时按成员模式（独立 / 路由）动态刷新
     for member in plan.members:
-        member.model = member_params.model
+        member.model = team_params.model
+    strategy = (getattr(config, "routing_strategy", "quality") or "quality").strip()
+    failover_on = failover_policy(config).enabled
+    captain_model = team_params.model
 
     state = build_team_state(
         team_id,
@@ -1212,6 +1593,9 @@ async def run_team(
         team_name=plan.team_name,
         plan_source=plan.source,
         plan_warning=warning,
+        routing_strategy=strategy,
+        failover_enabled=failover_on,
+        captain_model=captain_model,
     )
     save_team_state(context.session_factory, state)
     emit("team/created", {"team": state})
@@ -1232,6 +1616,9 @@ async def run_team(
             team_name=plan.team_name,
             plan_source=plan.source,
             plan_warning=warning,
+            routing_strategy=strategy,
+            failover_enabled=failover_on,
+            captain_model=captain_model,
         )
         save_team_state(context.session_factory, state)
         emit("team/snapshot", {"team": state})
@@ -1249,7 +1636,6 @@ async def run_team(
             goal=goal,
             context=context,
             config=config,
-            member_params=member_params,
             session_id=session_id,
             emit=emit,
             snapshot=snapshot,
@@ -1257,16 +1643,18 @@ async def run_team(
         )
         emit("team/status", {"phase": "synthesizing"})
         gate_failures, verdict = _gate_result(plan.tasks, quality_gate_enabled(config))
-        final_text, reasoning, finish = await _synthesize(
+        final_text, reasoning, finish, captain_model = await _synthesize(
             goal=goal,
             tasks=plan.tasks,
             context=context,
+            config=config,
             session_id=session_id,
             emit=emit,
             timeout_s=int(config.task_timeout_s or 300),
             verdict=verdict,
             gate_failures=gate_failures,
         )
+        emit("team/model", {"role": "captain", "model": captain_model})
     except asyncio.CancelledError:
         # 用户停止运行：任务被直接取消，必须自行落库终态，
         # 否则看板/面板会一直停留在「运行中」，直到下次服务重启才被收尾。
@@ -1294,6 +1682,9 @@ async def run_team(
             plan_warning=warning,
             ended_at=int(time.time() * 1000),
             duration_ms=cancelled_duration,
+            routing_strategy=strategy,
+            failover_enabled=failover_on,
+            captain_model=captain_model,
         )
         save_team_state(context.session_factory, state)
         emit("team/status", {"phase": "failed", "message": "运行已被用户取消"})
@@ -1307,16 +1698,18 @@ async def run_team(
                 task.error = _clip(f"调度异常: {exc}", 300)
         emit("team/status", {"phase": "synthesizing"})
         gate_failures, verdict = _gate_result(plan.tasks, quality_gate_enabled(config))
-        final_text, reasoning, finish = await _synthesize(
+        final_text, reasoning, finish, captain_model = await _synthesize(
             goal=goal,
             tasks=plan.tasks,
             context=context,
+            config=config,
             session_id=session_id,
             emit=emit,
             timeout_s=int(config.task_timeout_s or 300),
             verdict=verdict,
             gate_failures=gate_failures,
         )
+        emit("team/model", {"role": "captain", "model": captain_model})
 
     completed = sum(1 for task in plan.tasks if task.status == "completed")
     phase = "completed" if completed > 0 else "failed"
@@ -1337,6 +1730,9 @@ async def run_team(
         duration_ms=duration_ms,
         verdict=verdict,
         gate_failures=gate_failures,
+        routing_strategy=strategy,
+        failover_enabled=failover_on,
+        captain_model=captain_model,
     )
     save_team_state(context.session_factory, state)
     emit("team/status", {"phase": phase, "message": f"任务完成 {completed}/{len(plan.tasks)}"})
@@ -1392,6 +1788,11 @@ def team_summary(row: AgentTeamRun, session_title: str = "") -> dict[str, Any]:
         "ended_at": state.get("ended_at"),
         "duration_ms": state.get("duration_ms"),
         "updated_at": row.updated_at,
+        # 0.1.1：列表层也带上路由策略与故障切换概览，便于开放平台/MCP 直接消费
+        "captain_model": state.get("captain_model") or "",
+        "routing_strategy": state.get("routing_strategy") or "",
+        "failover_enabled": bool(state.get("failover_enabled")),
+        "failover_count": len(state.get("failover_trace") or []),
     }
 
 
@@ -1537,6 +1938,9 @@ def build_member_transcript(
         "role": str(member.get("role") or ""),
         "status": str(member.get("status") or ""),
         "model": str(member.get("model") or ""),
+        "model_mode": str(member.get("model_mode") or "inherit"),
+        "model_reason": str(member.get("model_reason") or ""),
+        "failover": list(member.get("failover") or []),
         "task_id": task_id or None,
         "task_subject": task_subject,
         "prompt": prompt,

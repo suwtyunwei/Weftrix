@@ -97,6 +97,21 @@ _INLINE_PARAM_RE = re.compile(r"<parameter=([^>]+)>\s*(.*?)\s*</parameter>", re.
 _inline_call_seq = 0
 
 
+def _reasoning_details_text(details: Any) -> str:
+    """把 reasoning_details 数组（部分 OpenAI 兼容实现）拼成纯文本。"""
+    if not isinstance(details, list):
+        return ""
+    parts: list[str] = []
+    for item in details:
+        if isinstance(item, dict):
+            text = item.get("text") or item.get("content") or ""
+        else:
+            text = str(item or "")
+        if text:
+            parts.append(str(text))
+    return "".join(parts)
+
+
 def _coerce_arg(raw: str) -> Any:
     text = raw.strip()
     if not text:
@@ -279,7 +294,12 @@ class LocalHarnessRuntime:
                 args = {}
             emit("tool/call", {"tool": full_name, "arguments": args})
             try:
-                result_text = await self._execute_tool(full_name, args, emit)
+                reused = self._reusable_result(full_name, args, emit)
+                if reused is not None:
+                    result_text = reused
+                else:
+                    result_text = await self._execute_tool(full_name, args, emit)
+                    self._record_reusable_result(full_name, args, result_text)
                 emit("tool/result", {"tool": full_name, "is_error": False, "content": result_text})
                 tool_results.append(f"[TOOL] {full_name} → {result_text}")
             except Exception as exc:  # 调用失败必须显性失败，不伪造成功
@@ -337,6 +357,44 @@ class LocalHarnessRuntime:
         for line in steps:
             emit("message/reasoning/delta", {"text": line + "\n"})
         return reasoning
+
+    def _reusable_result(
+        self, full_name: str, args: dict[str, Any], emit: EventCallback
+    ) -> str | None:
+        """机制层结果复用：相同查询在同一会话内已执行过时，直接返回历史结果。
+
+        仅在允许复用（用户未要求最新数据）且工具为查询类时生效；
+        写文件 / 执行命令等有副作用工具由 session_context 统一排除。
+        """
+        from . import session_context
+
+        if not getattr(self.context, "reuse_tool_results", True):
+            return None
+        result = session_context.lookup_tool_result(
+            getattr(self, "_session_id", ""),
+            full_name,
+            args,
+            session_factory=self.context.session_factory,
+        )
+        if result is None:
+            return None
+        emit(
+            "tool/reuse",
+            {
+                "tool": full_name,
+                "arguments": args,
+                "reason": "复用本会话已完成的查询结果，未重复调用工具",
+            },
+        )
+        return f"{result}\n\n（以上为本会话已查询到的结果，已直接复用，未重复调用工具。）"
+
+    def _record_reusable_result(self, full_name: str, args: dict[str, Any], result: str) -> None:
+        """记录查询类工具的成功结果，供后续相同调用复用。"""
+        from . import session_context
+
+        session_context.record_tool_result(
+            getattr(self, "_session_id", ""), full_name, args, result
+        )
 
     async def _execute_tool(
         self, full_name: str, args: dict[str, Any], emit: EventCallback | None = None
@@ -427,6 +485,7 @@ class LocalHarnessRuntime:
                 args,
                 kb_dataset_id=self.context.kb_dataset_id,
                 kb_dataset_name=self.context.kb_dataset_name,
+                user_id=self.context.user_id,
             )
 
     async def _call_tool(self, server: str, tool: str, args: dict[str, Any]) -> str:
@@ -618,10 +677,20 @@ class LocalHarnessRuntime:
             + extra_prompt
             + _FORMAT_GUIDE
             + mode_rules
+            # 结构化任务上下文优先（含目标/条件/工具结果/失败/意图）；无任务时回退产物提示
+            + (
+                getattr(self.context, "task_prompt", "")
+                or getattr(self.context, "artifact_prompt", "")
+                or ""
+            )
         )
         messages.append({"role": "system", "content": system_content})
-        if chat_mode:
-            messages.extend(self._chat_history_messages())
+        # 历史对话：所有模式统一继承（Chat 由本地运行时自行拼接，Agent 原缺失）。
+        # 历史消息只含纯文本正文，已按会话隔离；过短或为空时不影响本轮。
+        history = getattr(self.context, "history", None)
+        if history is None:
+            history = self._chat_history_messages() if chat_mode else []
+        messages.extend(history)
         messages.append({"role": "user", "content": user_content})
 
         # Chat 模式不下发任何工具（含内置文件/Office/MCP/插件工具）
@@ -773,7 +842,12 @@ class LocalHarnessRuntime:
                     continue
                 emit("tool/call", {"tool": full_name, "arguments": args})
                 try:
-                    result_text = await self._execute_tool(full_name, args, emit)
+                    reused = self._reusable_result(full_name, args, emit)
+                    if reused is not None:
+                        result_text = reused
+                    else:
+                        result_text = await self._execute_tool(full_name, args, emit)
+                        self._record_reusable_result(full_name, args, result_text)
                     emit("tool/result", {"tool": full_name, "is_error": False, "content": result_text})
                 except Exception as exc:  # 工具失败显性回传模型，不伪造成功
                     result_text = f"调用失败: {exc}"
@@ -941,9 +1015,15 @@ class LocalHarnessRuntime:
                         usage = chunk["usage"]
                     choice = (chunk.get("choices") or [{}])[0]
                     delta_obj = choice.get("delta") or {}
-                    # 推理增量：兼容 vLLM reasoning_content 与部分实现的 reasoning 字段
+                    # 推理增量：不同网关字段名不一致，逐一兼容：
+                    # vLLM / DeepSeek → reasoning_content；部分代理 → reasoning；
+                    # Ollama / llama.cpp 兼容层 → thinking；少数实现 → reasoning_details
                     reasoning_delta = (
-                        delta_obj.get("reasoning_content") or delta_obj.get("reasoning") or ""
+                        delta_obj.get("reasoning_content")
+                        or delta_obj.get("reasoning")
+                        or delta_obj.get("thinking")
+                        or _reasoning_details_text(delta_obj.get("reasoning_details"))
+                        or ""
                     )
                     if reasoning_delta and self.context.thinking:
                         reasoning_parts.append(reasoning_delta)

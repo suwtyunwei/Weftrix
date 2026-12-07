@@ -10,9 +10,11 @@ from ._platform_shared import (
     EMPTY_PARAMS,
     PLUGIN_CORE,
     SessionLocal,
+    _is_admin,
     _iso,
     _limit,
     _params,
+    _requester,
     _set_int,
     _workspace_target,
 )
@@ -304,7 +306,11 @@ def list_memories(args: dict[str, Any]) -> list[dict[str, Any]]:
     """长期记忆条目（可按用户过滤）。"""
     from ....models import MemoryItem
 
+    requester = _requester(args)
     user_id = str(args.get("user_id") or "").strip()
+    # 普通用户忽略 user_id 参数，强制只返回自己的记忆；管理员可跨用户查询
+    if not _is_admin(requester):
+        user_id = requester
     limit = _limit(args, 20, 100)
     with SessionLocal() as db:
         query = db.query(MemoryItem)

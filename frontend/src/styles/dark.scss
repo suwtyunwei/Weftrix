@@ -350,6 +350,28 @@ html.dark {
     }
   }
 
+  .composer .assistant-mode {
+    background: var(--app-surface-soft) !important;
+    border-color: var(--app-border) !important;
+  }
+
+  .composer .assistant-mode-btn {
+    color: var(--app-text-2) !important;
+  }
+
+  .composer .thinking-btn,
+  .composer .mode-btn {
+    color: var(--app-text-2) !important;
+    background: var(--app-surface-soft) !important;
+    border-color: var(--app-border) !important;
+  }
+
+  .composer .thinking-btn.active {
+    color: var(--app-primary) !important;
+    background: var(--app-primary-soft) !important;
+    border-color: var(--app-primary) !important;
+  }
+
   // ---------------- 对话正文细节
   .message-bubble table {
     background: var(--app-surface) !important;
@@ -395,8 +417,9 @@ html.dark {
   }
 
   .chat-header {
-    background: transparent !important;
-    border-bottom-color: var(--app-border) !important;
+    background: var(--app-surface) !important;
+    border-color: var(--app-border) !important;
+    box-shadow: var(--app-shadow) !important;
   }
 
   .chat-header-icon {
@@ -413,8 +436,8 @@ html.dark {
   }
 
   .header-tools {
-    background: var(--app-surface-soft) !important;
-    border-color: var(--app-border) !important;
+    background: transparent !important;
+    border-color: transparent !important;
     box-shadow: none !important;
   }
 
@@ -539,15 +562,215 @@ html.dark {
   .tool-call-item {
     background: var(--app-surface-soft) !important;
     border-color: var(--app-border) !important;
+    box-shadow: none !important;
+
+    &:hover {
+      border-color: var(--app-border-strong) !important;
+    }
 
     .tool-call-name {
       color: var(--app-text-1) !important;
     }
 
-    .tool-call-result {
-      color: var(--app-text-2) !important;
+    .tool-call-summary,
+    .tool-call-expand {
+      color: var(--app-text-3) !important;
+    }
+
+    .tool-call-expand:hover {
+      color: #a5b4fc !important;
+      background: rgb(99 102 241 / 16%) !important;
+    }
+
+    .tool-call-body {
       border-top-color: var(--app-border) !important;
     }
+
+    .tool-section-head {
+      color: var(--app-text-2) !important;
+    }
+
+    .tool-section-empty {
+      color: var(--app-text-3) !important;
+    }
+
+    .tool-code {
+      color: var(--app-text-2) !important;
+      background: var(--app-surface) !important;
+      border-color: var(--app-border) !important;
+
+      &.error {
+        color: #fca5a5 !important;
+        background: rgb(239 68 68 / 8%) !important;
+        border-color: rgb(239 68 68 / 26%) !important;
+      }
+    }
+
+    .tool-code-empty {
+      color: var(--app-text-3) !important;
+      background: var(--app-surface) !important;
+      border-color: var(--app-border) !important;
+    }
+  }
+
+  // 连续工具调用分组：外层统一承载卡片背景，内部条目不再各自成卡
+  .tool-group {
+    background: var(--app-surface-soft) !important;
+    border-color: var(--app-border) !important;
+    box-shadow: none !important;
+
+    &:hover {
+      border-color: var(--app-border-strong) !important;
+    }
+
+    &.is-running {
+      border-color: rgb(99 102 241 / 38%) !important;
+    }
+
+    &.is-error {
+      border-color: rgb(239 68 68 / 34%) !important;
+    }
+
+    .tool-call-item {
+      background: transparent !important;
+      border: 0 !important;
+      border-radius: 0 !important;
+      box-shadow: none !important;
+
+      &.is-running,
+      &.is-error {
+        background: transparent !important;
+      }
+
+      & + .tool-call-item {
+        border-top-color: var(--app-border) !important;
+      }
+    }
+  }
+
+  .tool-group-head {
+    background: linear-gradient(90deg, rgb(99 102 241 / 12%) 0%, transparent 100%) !important;
+    border-bottom-color: var(--app-border) !important;
+  }
+
+  .group-title {
+    color: var(--app-text-1) !important;
+  }
+
+  .group-count {
+    color: #a5b4fc !important;
+    background: rgb(99 102 241 / 16%) !important;
+  }
+
+  .group-names,
+  .group-toggle,
+  .tool-step {
+    color: var(--app-text-3) !important;
+  }
+
+  .group-status {
+    &.running {
+      color: #93c5fd !important;
+    }
+
+    &.success {
+      color: #6ee7b7 !important;
+    }
+
+    &.error {
+      color: #fca5a5 !important;
+    }
+  }
+
+  .tool-call-status {
+    &.running {
+      color: #93c5fd !important;
+      background: rgb(59 130 246 / 16%) !important;
+    }
+
+    &.success {
+      color: #6ee7b7 !important;
+      background: rgb(16 185 129 / 14%) !important;
+    }
+
+    &.error {
+      color: #fca5a5 !important;
+      background: rgb(239 68 68 / 14%) !important;
+    }
+  }
+
+  .tool-section-live {
+    color: #93c5fd !important;
+  }
+
+  .tool-json-wrap {
+    background: var(--app-surface) !important;
+    border-color: var(--app-border) !important;
+  }
+
+  .tool-result-state {
+    &.running {
+      color: #93c5fd !important;
+      background: rgb(59 130 246 / 10%) !important;
+      border-color: rgb(59 130 246 / 24%) !important;
+    }
+
+    &.empty {
+      color: var(--app-text-3) !important;
+      background: var(--app-surface) !important;
+      border-color: var(--app-border) !important;
+    }
+  }
+
+  .tool-result-alert {
+    color: #fca5a5 !important;
+    background: rgb(239 68 68 / 12%) !important;
+  }
+
+  .tool-result-action {
+    color: #a5b4fc !important;
+    background: rgb(99 102 241 / 14%) !important;
+
+    &:hover {
+      background: rgb(99 102 241 / 22%) !important;
+    }
+  }
+
+  .json-key {
+    color: var(--app-text-3) !important;
+  }
+
+  .json-value {
+    color: var(--app-text-2) !important;
+
+    &.is-string {
+      color: #6ee7b7 !important;
+    }
+
+    &.is-number {
+      color: #93c5fd !important;
+    }
+
+    &.is-bool {
+      color: #c4b5fd !important;
+    }
+
+    &.is-null {
+      color: var(--app-text-3) !important;
+    }
+  }
+
+  .json-row > .json-view {
+    border-left-color: var(--app-border) !important;
+  }
+
+  .json-empty {
+    color: var(--app-text-3) !important;
+  }
+
+  .json-more {
+    color: #a5b4fc !important;
+    background: rgb(99 102 241 / 14%) !important;
   }
 
   .msg-token-usage {

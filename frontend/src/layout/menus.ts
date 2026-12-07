@@ -14,6 +14,7 @@ import {
   Link,
   MagicStick,
   Monitor,
+  Opportunity,
   Setting,
   Share,
   Timer,
@@ -22,10 +23,17 @@ import {
 } from '@element-plus/icons-vue'
 import type { Component } from 'vue'
 
+export interface MenuChild {
+  path: string
+  title: string
+}
+
 export interface MenuItem {
   path: string
   title: string
   icon: Component
+  /** 子菜单：侧边栏中缩进展示，便于把同类页面收在一个入口下 */
+  children?: MenuChild[]
 }
 
 export interface MenuGroup {
@@ -52,6 +60,16 @@ export const menuGroups: MenuGroup[] = [
     title: '工作台',
     items: [
       { path: '/chat', title: '对话', icon: ChatDotRound },
+      {
+        path: '/agents/create',
+        title: '智能体工坊',
+        icon: MagicStick,
+        children: [
+          { path: '/agents/create', title: '一键生成' },
+          { path: '/agents', title: '我的智能体' }
+        ]
+      },
+      { path: '/memory-center', title: '记忆中心', icon: Collection },
       { path: '/history', title: '会话历史', icon: Clock },
       { path: '/traces', title: '运行轨迹', icon: Timer },
       { path: '/scheduled-tasks', title: '定时任务', icon: AlarmClock },
@@ -63,6 +81,12 @@ export const menuGroups: MenuGroup[] = [
 
 /** 设置对话框内的分区导航 */
 export const settingsGroups: SettingsGroup[] = [
+  {
+    title: '智能体',
+    items: [
+      { key: 'suggest', title: '问题推荐', icon: Opportunity, permission: 'knowledge_base.manage' }
+    ]
+  },
   {
     title: '能力集成',
     items: [

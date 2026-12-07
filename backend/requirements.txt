@@ -21,4 +21,5 @@ deepseek-harness-sdk>=0.2.1rc2
 python-docx>=1.1.0
 python-pptx>=1.0.0
 openpyxl>=3.1.0
+pymupdf>=1.24
 paramiko>=3.0

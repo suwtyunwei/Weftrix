@@ -154,6 +154,12 @@
                   </span>
                 </div>
                 <div class="md-card">
+                  <span class="md-key">模型来源</span>
+                  <span class="md-val" :title="member.model_reason || modelModeText(member.model_mode)">
+                    {{ modelModeText(member.model_mode) }}
+                  </span>
+                </div>
+                <div class="md-card">
                   <span class="md-key">当前任务</span>
                   <span class="md-val">{{ member.task_id || '—' }}</span>
                 </div>
@@ -167,6 +173,22 @@
                   <span class="md-key">状态</span>
                   <span class="md-val">{{ memberStatusText(member.status) }}</span>
                 </div>
+              </div>
+              <div v-if="member.failover && member.failover.length" class="member-failover">
+                <div class="member-detail-title"><span>模型故障切换</span></div>
+                <ol class="failover-list">
+                  <li
+                    v-for="(item, idx) in member.failover"
+                    :key="idx"
+                    :class="item.outcome"
+                  >
+                    <span class="fo-model">{{ item.label || item.model }}</span>
+                    <span class="fo-kind">
+                      {{ item.outcome === 'success' ? '成功' : failoverKindText(item.kind) }}
+                    </span>
+                    <span v-if="item.reason" class="fo-reason">{{ item.reason }}</span>
+                  </li>
+                </ol>
               </div>
               <div class="member-detail-title">
                 <span>完整产出</span>
@@ -663,6 +685,29 @@ function memberStatusText(status: AgentTeamMember['status']): string {
     error: '失败'
   }
   return map[status] || status
+}
+
+/** 成员模型来源：继承团队模型 / 独立指定 / 智能路由 */
+function modelModeText(mode?: string): string {
+  if (mode === 'explicit') return '独立指定'
+  if (mode === 'route') return '智能路由'
+  return '继承团队模型'
+}
+
+/** 故障切换原因的中文展示 */
+function failoverKindText(kind?: string): string {
+  const map: Record<string, string> = {
+    timeout: '超时',
+    connection: '连接失败',
+    rate_limit: '限流',
+    server: '服务异常',
+    auth: '鉴权失败',
+    not_found: '模型不存在',
+    context_overflow: '上下文超限',
+    bad_request: '请求参数错误',
+    unknown: '调用失败'
+  }
+  return map[kind || ''] || '调用失败'
 }
 
 function taskStatusText(status: AgentTeamTaskStatus): string {
@@ -1258,6 +1303,59 @@ function toggleTask(taskId: string) {
   font-size: 10.5px;
   font-weight: 400;
   color: var(--app-text-3);
+}
+
+/* ===== 模型故障切换轨迹 ===== */
+.member-failover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.failover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: baseline;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    background: var(--app-surface-soft);
+    border-left: 3px solid rgb(245 158 11 / 55%);
+    border-radius: 6px;
+  }
+
+  li.success {
+    border-left-color: rgb(34 197 94 / 60%);
+  }
+}
+
+.fo-model {
+  font-weight: 600;
+  color: var(--app-text-1);
+}
+
+.fo-kind {
+  color: #b45309;
+}
+
+li.success .fo-kind {
+  color: #15803d;
+}
+
+.fo-reason {
+  overflow: hidden;
+  color: var(--app-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .md-open-btn {

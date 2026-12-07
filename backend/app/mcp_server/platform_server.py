@@ -37,8 +37,12 @@ mcp = FastMCP(
 
 
 def _run(name: str, args: dict[str, Any]) -> Any:
-    """复用平台进程内能力注册表。"""
-    return CAPABILITIES[name]["handler"](args)
+    """复用平台进程内能力注册表；携带令牌时注入调用者身份用于数据隔离。"""
+    payload = dict(args)
+    identity = _request_identity()
+    if identity:
+        payload.setdefault("_user_id", identity[0])
+    return CAPABILITIES[name]["handler"](payload)
 
 
 # ---------------------------------------------------------------- 平台与健康

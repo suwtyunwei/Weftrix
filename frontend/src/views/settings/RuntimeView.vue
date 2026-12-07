@@ -141,7 +141,7 @@ onMounted(load)
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 4px 2px 18px;
+  padding: 18px 20px;
 }
 
 .rv-head {

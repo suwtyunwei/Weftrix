@@ -105,6 +105,17 @@ class RuntimeContext:
     auto_reason: str | None = None  # 人类可读的调度原因
     # 本轮注入的长期记忆条数（0 表示未注入；前端/轨迹可用于核对记忆是否生效）
     memory_injected: int = 0
+    # 本轮实际注入的记忆条目（id/content/category/source），供前端记忆抽屉白盒展示
+    memory_items: tuple[dict[str, str], ...] = ()
+    # 本轮检索调试信息（召回、评分、Token 消耗、未注入原因），供 Memory Center 展示
+    memory_debug: dict[str, Any] = field(default_factory=dict)
+    # 当前 Preset（Agent）id 与团队上下文，用于后端记忆作用域过滤
+    agent_id: str | None = None
+    team_id: str | None = None
+    # 当前会话所属用户：平台内置工具据此做数据隔离
+    user_id: str = ""
+    # 当前运行使用的模型配置 id，供异步记忆提取复用
+    model_config_id: str = ""
     # 权限预设：readonly(只读) / workspace(工作区内修改) / full(完全访问)
     access_mode: str = "workspace"
     # 助手模式：chat(纯对话,不调用任何工具) / agent(可规划并调用工具)
@@ -121,9 +132,27 @@ class RuntimeContext:
     # Preset 绑定的知识库（数据集）；None 表示未绑定，kb_search 将拒绝检索
     kb_dataset_id: str | None = None
     kb_dataset_name: str | None = None
+    # 对外智能体调用标识与凭证：桥接子进程据此生成可匿名访问的产物下载链接
+    public_agent_id: str | None = None
+    public_agent_token: str = ""
     # 是否输出来源引用：关闭时模型不被要求标注来源，且 kb_search 结果不落库 kb_sources
     citation_enabled: bool = True
     session_factory: Any = None
+    # 会话历史（仅本地运行时拼进 messages；SDK 由 harness 自身延续会话）
+    history: list[dict[str, str]] = field(default_factory=list)
+    # 历史任务产物提示词：引导模型复用已有查询结果，避免重复调用 MCP
+    artifact_prompt: str = ""
+    # 本轮是否允许复用历史工具结果（用户要求最新/重新执行时为 False）
+    reuse_tool_results: bool = True
+    # 结构化任务上下文提示词：SDK / 本地运行时每轮注入，新任务时为空
+    task_prompt: str = ""
+    # 本轮请求与上一轮任务的关系：continue / modify / supplement / correct / new_task
+    followup_intent: str = "unknown"
+    # 本轮是否需要先向用户澄清（如「从节点开始」存在歧义）
+    needs_clarify: bool = False
+    # 白盒信息：本轮注入了多少条任务步骤 / 可复用产物，供轨迹与测试核对
+    task_step_count: int = 0
+    artifact_count: int = 0
 
 
 class SdkStartupError(RuntimeError):
@@ -1125,6 +1154,7 @@ class _SdkHarness:
             started_ready = time.perf_counter()
 
             prompt_blocks = blocks
+            notes: list[str] = []
             if not entry.history_seeded:
                 # 进程重建后无法 resume，用平台侧历史补一段上下文，避免“失忆”；
                 # 但若本次人设（Preset / 插件指令）已变化，旧历史会把模型拉回旧人设，
@@ -1133,11 +1163,22 @@ class _SdkHarness:
                 with _persona_lock:
                     previous = _persona_seen.get(session_id)
                     _persona_seen[session_id] = persona
-                if previous is None or previous == persona:
+                # 用户明确发起全新任务时不要灌入旧任务历史，避免错误继承
+                if (previous is None or previous == persona) and (
+                    getattr(self.context, "followup_intent", "unknown") != "new_task"
+                ):
                     note = _history_note(session_id)
                     if note:
-                        prompt_blocks = [{"type": "text", "text": note}, *blocks]
+                        notes.append(note)
                 entry.history_seeded = True
+
+            # 每轮都注入结构化任务状态：SDK harness 自身只保留对话文本，
+            # 不包含平台侧的工具参数 / 结果 / 失败信息，追加要求时容易重新规划。
+            task_note = (getattr(self.context, "task_prompt", "") or "").strip()
+            if task_note:
+                notes.append(task_note)
+            if notes:
+                prompt_blocks = [{"type": "text", "text": "\n\n".join(notes)}, *blocks]
 
             result = Session(entry.harness, entry.dsh_session_id).run(
                 prompt_blocks, on_notification=_on_notification

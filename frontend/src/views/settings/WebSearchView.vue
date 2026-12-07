@@ -359,7 +359,7 @@ onMounted(load)
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-bottom: 4px;
+  padding: 18px 20px 4px;
 }
 
 .ws-head {

@@ -23,7 +23,29 @@ def _target(session: str, rel: str):
     return target
 
 
-# ---------- Word ----------
+# ---------- 生成后自动补预览 / 下载 ----------
+
+def test_doc_links_suffix_appends_preview_and_download():
+    from app.core.run_manager import _doc_links_suffix
+    from app.core.workspace_tools import download_url
+
+    url = download_url(SESSION, "reports/数据整理.docx")
+    files = {"reports/数据整理.docx": {"name": "数据整理.docx", "url": url}}
+    suffix = _doc_links_suffix(files, "已完成文档整理。")
+    assert "预览与下载" in suffix
+    assert url in suffix and "数据整理.docx" in suffix
+    # 模型已自行输出链接时不重复追加
+    assert _doc_links_suffix(files, f"已完成。{url}") == ""
+    assert _doc_links_suffix({}, "已完成。") == ""
+
+
+def test_download_url_encodes_chinese_and_space():
+    from app.core.workspace_tools import download_url
+
+    url = download_url(SESSION, "reports/数据 整理.docx")
+    assert url.startswith(f"/api/workspace/sessions/{SESSION}/download?path=reports/")
+    assert "%" in url  # 中文/空格已编码，Markdown 链接不会截断
+
 
 def test_create_word_with_headings_list_and_table():
     content = (

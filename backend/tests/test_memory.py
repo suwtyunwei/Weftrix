@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 
 import pytest
 
@@ -142,15 +143,16 @@ def test_relevance_and_prompt_block(client, monkeypatch):
         picked = svc.select_relevant(db, "admin", "支付系统最近总是超时怎么办", limit=3)
         assert picked and "支付系统" in picked[0].content
 
-        block, count = svc.build_prompt_block(db, "admin", "支付系统超时", limit=3)
+        block, count, items = svc.build_prompt_block(db, "admin", "支付系统超时", limit=3)
         assert count >= 1
+        assert len(items) == count
         assert "长期记忆" in block
         assert "支付系统" in block
 
         # 记忆关闭时不注入
         svc.update_setting(db, enabled=False)
-        block2, count2 = svc.build_prompt_block(db, "admin", "支付系统超时", limit=3)
-        assert block2 == "" and count2 == 0
+        block2, count2, items2 = svc.build_prompt_block(db, "admin", "支付系统超时", limit=3)
+        assert block2 == "" and count2 == 0 and items2 == []
     finally:
         db.close()
 
@@ -167,3 +169,42 @@ def test_memory_isolated_per_user(client, monkeypatch):
         assert len(svc.list_items(db, "alice")) == 1
     finally:
         db.close()
+
+
+def test_run_start_exposes_injected_memory_items(client):
+    """run/start 下发本轮实际注入的记忆条目，前端才能白盒展示记忆抽屉。"""
+    client.put(
+        "/api/memory/config",
+        json={"enabled": True, "auto_capture": True, "inject_limit": 5},
+    )
+    created = client.post(
+        "/api/memory/items",
+        json={"content": "我负责支付系统", "category": "fact"},
+    ).json()
+    session_id = client.post("/api/sessions", json={"title": "记忆白盒"}).json()["id"]
+    run = client.post(
+        f"/api/chat/sessions/{session_id}/runs", data={"text": "支付系统最近很慢"}
+    )
+    assert run.status_code == 201, run.text
+    run_id = run.json()["run_id"]
+
+    events: list[dict] = []
+    with client.stream(
+        "GET", f"/api/chat/sessions/{session_id}/runs/{run_id}/stream"
+    ) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if not line.startswith("data: "):
+                continue
+            event = json.loads(line[6:])
+            events.append(event)
+            if event["event_type"] in ("run/end", "error"):
+                break
+
+    start = next(e for e in events if e["event_type"] == "run/start")
+    payload = start["payload"]
+    assert payload["memory_injected"] >= 1
+    assert any(
+        item["id"] == created["id"] and "支付系统" in item["content"]
+        for item in payload["memory_items"]
+    )

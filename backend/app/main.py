@@ -356,16 +356,23 @@ async def lifespan(app: FastAPI):
                 log.info("市场插件平台同步结果: %s", result)
 
         asyncio.create_task(_sync_platform_plugins())
+        # 记忆维护：启动时恢复未完成提取任务，之后周期归档过期记忆
+        from .core import memory_extractor
+
+        memory_stop = asyncio.Event()
+        memory_task = asyncio.create_task(memory_extractor.maintenance_loop(memory_stop))
         try:
             yield
         finally:
+            memory_stop.set()
+            memory_task.cancel()
             from .core import dsh_web
 
             await dsh_web.shutdown()
             await scheduled_task_scheduler.stop()
 
 
-app = FastAPI(title="Weftrix", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Weftrix", version="0.1.1", lifespan=lifespan)
 
 # RBAC 权限中间件（先注册，保证 CORS 仍是最外层）
 app.middleware("http")(rbac_middleware)

@@ -77,6 +77,10 @@ class PresetIn(BaseModel):
     kb_dataset_name: str | None = None
     # 输出来源引用：开启时回答要求标注知识库来源（关闭则不注入标注要求、不落库来源）
     citation_enabled: bool = True
+    # 是否为该预设启用「对话问题推荐」（平台开关也需同时开启才生效）
+    suggest_enabled: bool = False
+    # 绑定的运行模型；None 表示跟随会话选择 / 平台默认模型
+    model_config_id: str | None = None
 
     @field_validator("skill_ids")
     @classmethod
@@ -89,6 +93,8 @@ class PresetIn(BaseModel):
 
 class PresetOut(PresetIn, ORMModel):
     id: str
+    # default=平台/手动创建，studio=智能体工坊自动生成
+    origin: str = "default"
     is_active: bool
     created_at: UtcDatetime
 
@@ -351,6 +357,11 @@ class ScheduledTaskRunOut(BaseModel):
 
 
 # ---------- 记忆 ----------
+MemoryType = Literal["user", "episodic", "semantic", "procedural"]
+MemoryStatus = Literal["pending", "active", "archived", "rejected"]
+MemoryScope = Literal["user", "agent", "team"]
+
+
 class MemoryConfigOut(BaseModel):
     """记忆功能配置（全局单例，默认关闭）。"""
 
@@ -369,6 +380,13 @@ class MemoryConfigIn(BaseModel):
 class MemoryItemIn(BaseModel):
     content: str = Field(min_length=1, max_length=500)
     category: Literal["preference", "fact", "instruction"] = "fact"
+    memory_type: MemoryType | None = None
+    scope: MemoryScope = "user"
+    agent_id: str | None = Field(default=None, max_length=32)
+    team_id: str | None = Field(default=None, max_length=32)
+    importance: float = Field(default=0.7, ge=0, le=1)
+    confidence: float = Field(default=0.9, ge=0, le=1)
+    explicit: bool = True
 
 
 class MemoryItemOut(ORMModel):
@@ -379,6 +397,245 @@ class MemoryItemOut(ORMModel):
     session_id: str | None = None
     hits: int = 0
     created_at: UtcDatetime
+    # Memory Center 扩展字段（旧前端可忽略）
+    memory_type: str = "semantic"
+    status: str = "active"
+    scope: str = "user"
+    agent_id: str | None = None
+    team_id: str | None = None
+    importance: float = 0.5
+    confidence: float = 0.8
+    explicit: bool = True
+    conflict_with: str | None = None
+    merged_into: str | None = None
+    review_note: str = ""
+    valid_until: UtcDatetime | None = None
+    last_used_at: UtcDatetime | None = None
+    updated_at: UtcDatetime | None = None
+
+
+# ---------- Memory Center ----------
+class MemoryPolicyOut(BaseModel):
+    """平台级记忆运行策略（仅管理员可写）。"""
+
+    enabled: bool = False
+    auto_capture: bool = True
+    inject_limit: int = 12
+    auto_extract_mode: str = "hybrid"
+    auto_organize: bool = True
+    review_policy: str = "low_confidence"
+    review_threshold: float = 0.6
+    retrieval_mode: str = "hybrid"
+    token_budget: int = 800
+    max_recall: int = 12
+    score_threshold: float = 0.15
+    permission_scope: str = "private"
+    lifecycle_days: int = 180
+    extraction_model_id: str = ""
+    embedding_model_id: str = ""
+    updated_at: UtcDatetime | None = None
+
+
+class MemoryPolicyIn(BaseModel):
+    enabled: bool | None = None
+    auto_capture: bool | None = None
+    inject_limit: int | None = Field(default=None, ge=1, le=50)
+    auto_extract_mode: Literal["rules", "hybrid"] | None = None
+    auto_organize: bool | None = None
+    review_policy: Literal["never", "low_confidence", "all"] | None = None
+    review_threshold: float | None = Field(default=None, ge=0, le=1)
+    retrieval_mode: Literal["keyword", "embedding", "hybrid"] | None = None
+    token_budget: int | None = Field(default=None, ge=100, le=8000)
+    max_recall: int | None = Field(default=None, ge=1, le=50)
+    score_threshold: float | None = Field(default=None, ge=0, le=1)
+    # user 为当前规范值；private 仅为兼容旧前端/旧配置保留，服务端会归一为 user
+    permission_scope: Literal["private", "user", "agent", "team"] | None = None
+    lifecycle_days: int | None = Field(default=None, ge=0, le=3650)
+    extraction_model_id: str | None = None
+    embedding_model_id: str | None = None
+
+
+class MemoryPreferenceOut(BaseModel):
+    """用户个人记忆偏好。"""
+
+    enabled: bool = True
+    auto_capture: bool = True
+    token_budget: int = 0
+    max_recall: int = 0
+    updated_at: UtcDatetime | None = None
+
+
+class MemoryPreferenceIn(BaseModel):
+    enabled: bool | None = None
+    auto_capture: bool | None = None
+    token_budget: int | None = Field(default=None, ge=0, le=8000)
+    max_recall: int | None = Field(default=None, ge=0, le=50)
+
+
+class MemoryCenterItemOut(ORMModel):
+    id: str
+    user_id: str
+    content: str
+    category: str
+    memory_type: str
+    source: str
+    status: str
+    scope: str
+    session_id: str | None = None
+    agent_id: str | None = None
+    team_id: str | None = None
+    importance: float = 0.5
+    confidence: float = 0.8
+    explicit: bool = True
+    hits: int = 0
+    conflict_with: str | None = None
+    merged_into: str | None = None
+    review_note: str = ""
+    source_ref: str = ""
+    embedding_model: str = ""
+    created_at: UtcDatetime
+    updated_at: UtcDatetime | None = None
+    valid_until: UtcDatetime | None = None
+    last_used_at: UtcDatetime | None = None
+    archived_at: UtcDatetime | None = None
+
+
+class MemoryCenterItemUpdate(BaseModel):
+    content: str | None = Field(default=None, min_length=1, max_length=500)
+    category: Literal["preference", "fact", "instruction"] | None = None
+    memory_type: MemoryType | None = None
+    status: MemoryStatus | None = None
+    scope: MemoryScope | None = None
+    agent_id: str | None = Field(default=None, max_length=32)
+    team_id: str | None = Field(default=None, max_length=32)
+    importance: float | None = Field(default=None, ge=0, le=1)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    explicit: bool | None = None
+    valid_until: datetime | None = None
+    review_note: str | None = Field(default=None, max_length=500)
+
+
+class MemoryReviewIn(BaseModel):
+    action: Literal["approve", "reject", "archive", "restore"]
+    note: str = Field(default="", max_length=500)
+
+
+class MemoryMergeIn(BaseModel):
+    source_ids: list[str] = Field(min_length=1, max_length=20)
+    content: str | None = Field(default=None, max_length=500)
+    category: Literal["preference", "fact", "instruction"] | None = None
+    memory_type: MemoryType | None = None
+
+
+class MemoryVersionOut(ORMModel):
+    id: str
+    item_id: str
+    version: int
+    change_type: str
+    changed_by: str
+    created_at: UtcDatetime
+    snapshot: dict[str, Any] = Field(default_factory=dict)
+
+
+class MemoryOverviewOut(BaseModel):
+    total: int = 0
+    by_type: dict[str, int] = Field(default_factory=dict)
+    by_status: dict[str, int] = Field(default_factory=dict)
+    pending: int = 0
+    conflicts: int = 0
+    recent_7d: int = 0
+    hits_total: int = 0
+    injected_7d: int = 0
+    tokens_7d: int = 0
+    latest: list[MemoryCenterItemOut] = Field(default_factory=list)
+
+
+class MemoryCenterListOut(BaseModel):
+    items: list[MemoryCenterItemOut] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+
+
+class MemoryRetrievalItemOut(BaseModel):
+    id: str
+    content: str
+    memory_type: str
+    category: str
+    score: float
+    relevance: float
+    importance: float
+    confidence: float
+    recency: float
+    usage: float
+    tokens: int
+    injected: bool = True
+    skip_reason: str = ""
+
+
+class MemoryRetrievalSkippedOut(BaseModel):
+    id: str
+    content: str
+    score: float
+    reason: str
+
+
+class MemoryRetrievalDebugOut(BaseModel):
+    query: str
+    mode: str
+    embedding_used: bool = False
+    embedding_error: str = ""
+    latency_ms: int = 0
+    token_budget: int = 0
+    token_used: int = 0
+    max_recall: int = 0
+    threshold: float = 0
+    items: list[MemoryRetrievalItemOut] = Field(default_factory=list)
+    skipped: list[MemoryRetrievalSkippedOut] = Field(default_factory=list)
+    log_id: str | None = None
+
+
+class MemoryRetrievalLogOut(ORMModel):
+    id: str
+    user_id: str
+    session_id: str | None = None
+    run_id: str | None = None
+    query: str
+    latency_ms: int
+    token_used: int
+    injected_count: int
+    recall: list[dict[str, Any]] = Field(default_factory=list)
+    skipped: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: UtcDatetime
+
+
+# ---------- 对话问题推荐 ----------
+class SuggestConfigOut(BaseModel):
+    """对话问题推荐配置（全局单例，默认关闭）。"""
+
+    enabled: bool = False
+    source: str = "kb"
+    batch_size: int = 5
+    updated_at: UtcDatetime | None = None
+
+
+class SuggestConfigIn(BaseModel):
+    enabled: bool | None = None
+    source: Literal["kb", "model"] | None = None
+    batch_size: int | None = Field(default=None, ge=3, le=8)
+
+
+class SuggestQuestionOut(BaseModel):
+    """一条推荐问题：source 标记生成来源（qa 问答对 / doc 文档 / keyword 关键词）。"""
+
+    question: str
+    source: str = "doc"
+
+
+class SuggestQuestionsOut(BaseModel):
+    enabled: bool = False
+    kb_name: str | None = None
+    items: list[SuggestQuestionOut] = []
 
 
 # ---------- LDAP 接入 ----------
@@ -565,6 +822,12 @@ class AgentTeamRoleIn(BaseModel):
     name: str = Field(min_length=1, max_length=32)
     role: str = Field(default="", max_length=64)
     description: str = Field(default="", max_length=256)
+    # 成员模型模式：inherit（继承团队模型，0.1.0 默认）/ explicit（独立指定）/ route（智能路由）
+    model_mode: Literal["inherit", "explicit", "route"] = "inherit"
+    # explicit 模式下从模型管理列表中选择的模型配置 id
+    model_config_id: str | None = Field(default=None, max_length=32)
+    # 复用已有 Agent Preset：成员执行时应用该预设的系统提示词 / 技能 / MCP / 插件
+    preset_id: str | None = Field(default=None, max_length=32)
 
 
 class AgentTeamRoleOut(AgentTeamRoleIn):
@@ -577,11 +840,20 @@ class AgentTeamConfigIn(BaseModel):
     max_members: int = Field(default=4, ge=2, le=8)
     max_parallel: int = Field(default=2, ge=1, le=8)
     max_tasks: int = Field(default=8, ge=1, le=20)
-    planning_mode: Literal["auto", "model", "template", "fast"] = "fast"
+    planning_mode: Literal["auto", "model", "template", "fast"] = "auto"
     task_timeout_s: int = Field(default=300, ge=30, le=1800)
     # 质量门禁：验证/审查阶段失败时团队门禁结论为 fail
     quality_gate: bool = True
     member_model_config_id: str | None = None
+    # 任务级智能路由策略：quality / speed / cost
+    routing_strategy: Literal["quality", "speed", "cost"] = "quality"
+    # 模型故障切换：开启后按顺序切换备用模型
+    failover_enabled: bool = False
+    failover_model_ids: list[str] = Field(default_factory=list)
+    # 同一模型的可重试次数（仅限可恢复错误）
+    failover_retries: int = Field(default=1, ge=0, le=5)
+    # 单次调用额外超时（秒），0=沿用任务超时
+    failover_timeout_s: int = Field(default=0, ge=0, le=1800)
     roles: list[AgentTeamRoleIn] = Field(default_factory=list)
 
 
@@ -629,6 +901,11 @@ class AgentTeamSummaryOut(BaseModel):
     ended_at: int | None = None
     duration_ms: int | None = None
     updated_at: UtcDatetime | None = None
+    # 0.1.1：任务级路由策略、模型故障切换与队长模型
+    captain_model: str = ""
+    routing_strategy: str = ""
+    failover_enabled: bool = False
+    failover_count: int = 0
 
 
 class AgentTeamListOut(BaseModel):
@@ -1177,3 +1454,223 @@ class UserTokenCreatedOut(BaseModel):
 
     token: str
     item: UserTokenOut
+
+
+# ---------- 智能体生成与发布 ----------
+class AgentMcpIn(BaseModel):
+    """生成智能体时顺带接入的平台 MCP 服务。"""
+
+    name: str | None = Field(default=None, max_length=32)
+    url: str = Field(min_length=8, max_length=512)
+    token: str = Field(default="", max_length=512)
+
+
+class AgentGenerateIn(BaseModel):
+    prompt: str = Field(min_length=2, max_length=2000)
+    mcp: AgentMcpIn | None = None
+    # 智能体运行模型；为空表示跟随平台默认模型
+    model_config_id: str | None = None
+    # 能力智能预判：用户在确认前已预选的插件 / 技能 / 知识库
+    plugin_ids: list[str] = Field(default_factory=list)
+    skill_ids: list[str] = Field(default_factory=list)
+    kb_dataset_id: str | None = None
+
+
+class AgentGenerateOut(BaseModel):
+    config: dict[str, Any]
+    warnings: list[str] = Field(default_factory=list)
+
+
+# ---------- 配置工作台的 AI 能力（当前 Mock，接口协议保持不变） ----------
+class AgentCopilotConfigIn(BaseModel):
+    """以完整配置作为 AI 推演上下文。"""
+
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentInstructionIn(AgentCopilotConfigIn):
+    instruction: str = Field(min_length=1, max_length=500)
+
+
+class AgentInstructionOut(BaseModel):
+    reply: str
+    patch: dict[str, Any] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
+    generated_by: str = "mock"
+
+
+class AgentConflictItem(BaseModel):
+    id: str
+    severity: str
+    target: str
+    target_label: str = ""
+    title: str
+    detail: str
+    suggestion: str = ""
+    fix: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentConflictOut(BaseModel):
+    conflicts: list[AgentConflictItem] = Field(default_factory=list)
+    checked_at: str = ""
+    generated_by: str = "mock"
+
+
+class AgentSandboxIn(AgentCopilotConfigIn):
+    question: str = Field(default="", max_length=500)
+
+
+class AgentSandboxOut(BaseModel):
+    reply: str
+    latency_ms: int = 0
+    tokens: int = 0
+    model: str = "copilot-mock"
+
+
+class AgentCreateIn(BaseModel):
+    """创建智能体：config 为生成页确认后的结构化配置。"""
+
+    config: dict[str, Any]
+
+
+class AgentDeploymentOut(ORMModel):
+    agent_id: str
+    preset_id: str
+    name: str
+    description: str
+    enabled: bool
+    # 仅登录用户可见；Widget 嵌入代码只使用 widget_token
+    api_key: str
+    widget_token: str
+    appearance: dict[str, Any] = Field(default_factory=dict)
+    allowed_origins: list[str] = Field(default_factory=list)
+    rate_limit_per_minute: int = 0
+    access_mode: str = "workspace"
+    # 是否允许联网搜索 / 终端出网（智能体级别配置）
+    web_search: bool = False
+    current_version_id: str | None = None
+    canary_version_id: str | None = None
+    canary_percent: int = 0
+    call_count: int = 0
+    message_count: int = 0
+    last_used_at: UtcDatetime | None = None
+    created_at: UtcDatetime | None = None
+    # 创建者账号（列表展示「谁生成的」）
+    created_by: str | None = None
+    # 关联预设信息（便于列表直接展示能力标签）
+    preset_name: str = ""
+    preset_mode: str = "standard"
+    preset_kb_name: str | None = None
+
+
+class AgentCreatedOut(BaseModel):
+    preset_id: str
+    deployment: AgentDeploymentOut
+
+
+class AgentUpdateIn(BaseModel):
+    """更新智能体：外观/安全字段与底层预设配置都可选。"""
+
+    name: str | None = None
+    description: str | None = None
+    enabled: bool | None = None
+    appearance: dict[str, Any] | None = None
+    allowed_origins: list[str] | None = None
+    # 每个来源 IP 每分钟最大请求数；0 表示不限制
+    rate_limit_per_minute: int | None = None
+    # 运行权限预设：readonly / workspace / full
+    access_mode: str | None = None
+    # 是否允许联网搜索 / 终端出网
+    web_search: bool | None = None
+    # 底层 Preset 配置
+    system_prompt: str | None = None
+    mode: str | None = None
+    mcp_server_ids: list[str] | None = None
+    plugin_ids: list[str] | None = None
+    skill_ids: list[str] | None = None
+    kb_dataset_id: str | None = None
+    kb_dataset_name: str | None = None
+    # 绑定的运行模型；显式传 null 表示跟随平台默认
+    model_config_id: str | None = None
+    suggest_enabled: bool | None = None
+    citation_enabled: bool | None = None
+
+
+class AgentSecretOut(BaseModel):
+    """凭证轮换结果：仅返回本次新生成的凭证。"""
+
+    kind: Literal["api", "widget"]
+    value: str
+
+
+class AgentStatsItem(BaseModel):
+    date: str
+    total: int
+    success: int
+    failed: int
+    tokens: int = 0
+    avg_latency_ms: int = 0
+
+
+class AgentStatsOut(BaseModel):
+    call_count: int = 0
+    message_count: int = 0
+    last_used_at: UtcDatetime | None = None
+    today_calls: int = 0
+    success_rate: float = 0.0
+    total_tokens: int = 0
+    avg_latency_ms: int = 0
+    satisfaction_rate: float = 0.0
+    feedback_up: int = 0
+    feedback_down: int = 0
+    # 近 7 天高频问题 TOP3（按完全相同问题聚合）
+    top_questions: list[str] = Field(default_factory=list)
+    series: list[AgentStatsItem] = Field(default_factory=list)
+
+
+class AgentCallItem(BaseModel):
+    id: str
+    session_id: str
+    channel: str
+    status: str
+    latency_ms: int
+    tokens: int = 0
+    question: str = ""
+    created_at: UtcDatetime
+
+
+class AgentFeedbackIn(BaseModel):
+    session_id: str = ""
+    message_id: str = ""
+    rating: Literal[1, -1]
+    # 点踩原因（选填）
+    reason: str = Field(default="", max_length=200)
+
+
+class AgentVersionOut(BaseModel):
+    id: str
+    agent_id: str
+    label: str
+    created_by: str = ""
+    created_at: UtcDatetime | None = None
+
+
+class AgentCanaryIn(BaseModel):
+    version_id: str | None = None
+    percent: int = 0
+
+
+class PublicChatIn(BaseModel):
+    message: str = Field(min_length=1, max_length=8000)
+    session_id: str | None = None
+    stream: bool = False
+    # 调用方用户标识/名称：用于个性化问答（Widget 可传入）
+    user_id: str | None = None
+    user_name: str | None = None
+
+
+class PublicChatOut(BaseModel):
+    session_id: str
+    content: str
+    finish_reason: str | None = None
+    duration_ms: int = 0

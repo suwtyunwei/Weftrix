@@ -30,7 +30,7 @@
             <el-tooltip :content="item.title" placement="right" :disabled="!app.collapsed">
               <div
                 class="nav-item"
-                :class="{ active: isActive(item.path) }"
+                :class="{ active: isItemActive(item) }"
                 @click="onNavClick(item.path)"
               >
                 <el-icon :size="17"><component :is="item.icon" /></el-icon>
@@ -60,6 +60,20 @@
                 <span v-if="isActive(item.path)" class="nav-indicator" />
               </div>
             </el-tooltip>
+
+            <!-- 通用子菜单：缩进展示，状态与父级联动 -->
+            <div v-if="item.children && !app.collapsed" class="nav-sub">
+              <div
+                v-for="child in item.children"
+                :key="child.path"
+                class="nav-sub-item"
+                :class="{ active: route.path === child.path }"
+                @click="navigate(child.path)"
+              >
+                <span class="nav-sub-dot" />
+                <span class="nav-sub-label">{{ child.title }}</span>
+              </div>
+            </div>
 
             <!-- 会话历史：可整体展开 / 收起，默认展示 10 条 -->
             <el-collapse-transition v-if="item.path === '/history' && !app.collapsed">
@@ -148,18 +162,18 @@
         </div>
       </el-tooltip>
       <UsageStatsCard :collapsed="app.collapsed" />
-      <span v-show="!app.collapsed" class="version" title="平台版本 v0.1.0">
+      <span v-show="!app.collapsed" class="version" title="平台版本 v0.1.1">
         <span class="version-dot" />
-        <span class="version-num">v0.1.0</span>
+        <span class="version-num">v0.1.1</span>
       </span>
     </div>
 
-    <SettingsDialog v-model="settingsOpen" />
+    <SettingsDialog ref="settingsRef" v-model="settingsOpen" />
   </aside>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { ArrowDown, ArrowUp, Box, Delete, EditPen, MoreFilled, Plus, Top } from '@element-plus/icons-vue'
@@ -168,7 +182,7 @@ import { useAppStore } from '@/store/app'
 import { useChatStore } from '@/store/chat'
 import { fetchMe } from '@/api/auth'
 import type { ChatSession } from '@/types'
-import { menuGroups, settingsEntry } from '../menus'
+import { menuGroups, settingsEntry, type MenuItem } from '../menus'
 import UsageStatsCard from './UsageStatsCard.vue'
 import SettingsDialog from './SettingsDialog.vue'
 
@@ -183,6 +197,14 @@ const runningSet = computed(() => new Set(runningSessionIds.value))
 
 const expanded = ref(false)
 const settingsOpen = ref(false)
+const settingsRef = ref<{ openSection?: (key: string) => void } | null>(null)
+
+/** 其他页面通过事件唤起设置弹窗并定位到指定分区，复用现有设置入口 */
+function openSettingsSection(event: Event) {
+  const key = (event as CustomEvent<{ key?: string }>).detail?.key
+  settingsOpen.value = true
+  if (key) nextTick(() => settingsRef.value?.openSection?.(key))
+}
 // 系统审计为敏感入口：仅超级管理员或拥有 audit.read 的用户可见
 const canAudit = ref(false)
 
@@ -201,7 +223,24 @@ function onNavClick(path: string) {
     toggleSessions()
     return
   }
+  navigate(path)
+}
+
+/** 跳转菜单；点击当前已激活入口时通知页面重置，避免停留在上一次的结果页 */
+function navigate(path: string) {
+  if (route.path === path) {
+    window.dispatchEvent(new CustomEvent('weftrix:route-reenter', { detail: { path } }))
+    return
+  }
   router.push(path)
+}
+
+// 子菜单默认常驻展开，父级入口点击后进入默认页
+function isItemActive(item: MenuItem): boolean {
+  if (item.children?.length) {
+    return item.children.some((child) => isActive(child.path))
+  }
+  return isActive(item.path)
 }
 
 /** 按后端功能开关与权限过滤菜单 */
@@ -222,6 +261,7 @@ const visibleSessions = computed(() =>
 let runningTimer: number | undefined
 
 onMounted(() => {
+  window.addEventListener('weftrix:open-settings', openSettingsSection)
   // 审计入口权限（后端 /api/audit 本身也会做同样的权限校验）
   fetchMe()
     .then((res) => {
@@ -242,6 +282,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (runningTimer) window.clearInterval(runningTimer)
+  window.removeEventListener('weftrix:open-settings', openSettingsSection)
 })
 
 function isActive(path: string): boolean {
@@ -466,6 +507,72 @@ function fmtDate(iso?: string): string {
 }
 
 .nav-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.nav-sub {
+  position: relative;
+  padding: 2px 0 6px 26px;
+  margin-bottom: 4px;
+
+  &::before {
+    content: '';
+    position: absolute;
+    top: 4px;
+    bottom: 10px;
+    left: 22px;
+    width: 1px;
+    background: linear-gradient(180deg, var(--app-border) 0%, transparent 100%);
+  }
+}
+
+.nav-sub-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px 7px 14px;
+  margin-bottom: 1px;
+  font-size: 12.5px;
+  color: var(--app-text-2);
+  cursor: pointer;
+  border-radius: 7px;
+  transition: background-color 0.16s, color 0.16s;
+
+  &:hover {
+    color: var(--app-text-1);
+    background: var(--app-surface-hover);
+
+    .nav-sub-dot {
+      background: var(--app-primary);
+    }
+  }
+
+  &.active {
+    font-weight: 600;
+    color: var(--app-primary);
+    background: var(--app-primary-softer);
+
+    .nav-sub-dot {
+      background: var(--app-primary);
+      box-shadow: 0 0 0 3px var(--app-primary-soft);
+    }
+  }
+}
+
+.nav-sub-dot {
+  position: absolute;
+  left: 3px;
+  width: 5px;
+  height: 5px;
+  background: var(--app-border-strong);
+  border-radius: 50%;
+  transition: background-color 0.16s, box-shadow 0.16s;
+}
+
+.nav-sub-label {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;

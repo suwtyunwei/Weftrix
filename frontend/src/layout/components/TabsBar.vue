@@ -7,7 +7,7 @@
           :key="tab.path"
           class="tab"
           :class="{ active: tab.path === route.path }"
-          @click="router.push(tab.path)"
+          @click="activate(tab.path)"
         >
           <span class="tab-dot" />
           <span class="tab-title">{{ tab.title }}</span>
@@ -33,6 +33,14 @@ import { useAppStore } from '@/store/app'
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
+
+function activate(path: string) {
+  if (route.path === path) {
+    window.dispatchEvent(new CustomEvent('weftrix:route-reenter', { detail: { path } }))
+    return
+  }
+  router.push(path)
+}
 
 function close(path: string) {
   const next = app.removeTab(path)

@@ -17,6 +17,17 @@
             <span class="chat-title">{{ currentSession?.title || '智能助手' }}</span>
             <span class="chat-subtitle">智能助手 · 支持工具调用与多轮对话</span>
           </div>
+          <button
+            type="button"
+            class="memory-badge"
+            :class="{ active: memoryBadgeCount > 0 }"
+            data-testid="memory-badge"
+            :title="`查看本次对话注入的 ${memoryBadgeCount} 条记忆`"
+            @click="memoryDrawer = true"
+          >
+            <span class="memory-badge-icon">🧠</span>
+            <span class="memory-badge-text">记忆已应用 {{ memoryBadgeCount }} 条</span>
+          </button>
         </div>
 
         <div class="chat-header-right">
@@ -32,7 +43,7 @@
               clearable
               size="small"
               class="header-select preset-select"
-              style="width: 156px"
+              style="width: 142px"
               placement="bottom-end"
               popper-class="chat-header-popper"
               :title="currentPreset?.description || currentPreset?.name || '选择预设'"
@@ -49,7 +60,7 @@
               clearable
               size="small"
               class="header-select model-select"
-              style="width: 208px"
+              style="width: 190px"
               placement="bottom-end"
               popper-class="chat-header-popper"
               :title="modelSelectorTitle"
@@ -122,6 +133,24 @@
         <span class="queue-tip">当前回复结束后将自动发送</span>
       </div>
 
+      <!-- 推荐问题条：基于当前会话绑定知识库生成，点击填入输入框 -->
+      <SuggestBar
+        v-show="!sending"
+        :session-id="currentSessionId"
+        @select="onSuggestSelect"
+      />
+
+      <!-- 无感记忆提取提示：浮在输入框上方，不打断输入 -->
+      <transition name="memory-toast">
+        <div v-if="memoryToast" class="memory-toast" role="status">
+          <span class="memory-toast-glow">✨</span>
+          <span class="memory-toast-text">
+            已自动记住：<strong>{{ memoryToast.content }}</strong>
+          </span>
+          <span class="memory-toast-chip">{{ memoryCategoryLabel(memoryToast.category) }}</span>
+        </div>
+      </transition>
+
       <!-- 底部输入区 -->
       <ChatInput
         ref="chatInputRef"
@@ -134,7 +163,97 @@
         @update:show-web-sources="showWebSources = $event"
         @send="handleSend"
         @cancel="handleCancel"
+        @memory-created="onMemoryCreated"
       />
+
+      <!-- 当前对话记忆抽屉：白盒展示本轮注入内容，可忽略或删除 -->
+      <el-drawer
+        v-model="memoryDrawer"
+        class="memory-drawer"
+        direction="rtl"
+        size="380px"
+        :with-header="false"
+        append-to-body
+      >
+        <div class="memory-drawer-shell">
+          <div class="memory-drawer-head">
+            <span class="memory-drawer-orb">🧠</span>
+            <div class="memory-drawer-title">
+              <strong>本次对话记忆</strong>
+              <small>
+                已注入 {{ memoryBadgeCount }} 条
+                <template v-if="memoryDebug">
+                  · Token {{ memoryDebug.token_used || 0 }}/{{ memoryDebug.token_budget || 0 }}
+                </template>
+                · 仅对当前账号生效
+              </small>
+            </div>
+            <button
+              type="button"
+              class="memory-drawer-close"
+              aria-label="关闭记忆抽屉"
+              @click="memoryDrawer = false"
+            >
+              <el-icon><Close /></el-icon>
+            </button>
+          </div>
+
+          <div class="memory-drawer-body">
+            <div v-if="!visibleMemories.length" class="memory-drawer-empty">
+              <span class="memory-empty-orb">🧠</span>
+              <strong>当前对话暂无注入记忆</strong>
+              <p>发送包含「记住」「以后」「我负责」等内容的句子，或点击输入框的 🧠+ 手动添加。</p>
+            </div>
+            <transition-group
+              v-else
+              name="memory-row"
+              tag="div"
+              class="memory-drawer-list"
+            >
+              <article
+                v-for="item in visibleMemories"
+                :key="item.id"
+                class="memory-drawer-item"
+                :class="`cat-${item.category}`"
+              >
+                <div class="memory-item-top">
+                  <span class="memory-cat">{{ memoryCategoryLabel(item.category) }}</span>
+                  <span class="memory-source">
+                    {{ item.source === 'auto' ? '自动记录' : '手动添加' }}
+                  </span>
+                  <span v-if="item.score" class="memory-score">
+                    相关度 {{ Math.round(Number(item.score) * 100) }}%
+                  </span>
+                </div>
+                <p class="memory-content">{{ item.content }}</p>
+                <div class="memory-item-actions">
+                  <button type="button" title="本次对话忽略" @click="ignoreMemory(item)">
+                    <el-icon><Hide /></el-icon>
+                    忽略
+                  </button>
+                  <button
+                    type="button"
+                    class="danger"
+                    title="从记忆库删除"
+                    @click="deleteMemory(item)"
+                  >
+                    <el-icon><Delete /></el-icon>
+                    删除
+                  </button>
+                </div>
+              </article>
+            </transition-group>
+          </div>
+
+          <div class="memory-drawer-foot">
+            <span>💡 记忆只在相关话题中注入</span>
+            <button type="button" class="memory-center-link" @click="openMemoryCenter">
+              打开记忆中心
+              <el-icon><ArrowRight /></el-icon>
+            </button>
+          </div>
+        </div>
+      </el-drawer>
     </div>
   </div>
 </template>
@@ -144,14 +263,21 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, Cpu, MagicStick, Share } from '@element-plus/icons-vue'
+import { ArrowRight, Close, Cpu, Delete, Hide, MagicStick, Share } from '@element-plus/icons-vue'
 import MessageList, { type DisplayMessage } from './components/MessageList.vue'
 import TeamPanel from './components/TeamPanel.vue'
 import ChatInput from './components/ChatInput.vue'
+import SuggestBar from './components/SuggestBar.vue'
 import WorkspacePicker from './components/WorkspacePicker.vue'
 import AskDialog from './components/AskDialog.vue'
 import { cancelRun, createRun, getActiveRun, listMessages, runStreamUrl, updateSession } from '@/api/chat'
 import { getAgentTeamConfig, getLatestAgentTeam } from '@/api/agentTeams'
+import {
+  deleteMemoryItem,
+  listMemoryItems,
+  type MemoryCategory,
+  type MemoryItem
+} from '@/api/memory'
 import { listModels } from '@/api/models'
 import { listPresets } from '@/api/presets'
 import { fetchMe } from '@/api/auth'
@@ -189,6 +315,122 @@ const teamEnabled = ref(false)
 // 当前账号是否拥有 Agent 模式权限（chat.agent），默认可用，拉到 /auth/me 后校正
 const agentAllowed = ref(true)
 const teamTrigger = ref<'command' | 'always'>('command')
+
+// ---- 记忆白盒化：本轮注入内容 / 无感提取提示 / 手动添加 ----
+const memoryDrawer = ref(false)
+const injectedMemories = ref<MemoryItem[]>([])
+// 本轮记忆检索调试数据（Token/召回/未注入原因），来自 run/start SSE
+const memoryDebug = ref<{
+  token_used?: number
+  token_budget?: number
+  max_recall?: number
+  latency_ms?: number
+} | null>(null)
+const ignoredMemoryIds = ref<string[]>([])
+const memoryToast = ref<{ content: string; category: MemoryCategory } | null>(null)
+const memoryToastQueue = ref<{ content: string; category: MemoryCategory }[]>([])
+const visibleMemories = computed(() =>
+  injectedMemories.value.filter((item) => !ignoredMemoryIds.value.includes(item.id))
+)
+const memoryBadgeCount = computed(() => visibleMemories.value.length)
+const MEMORY_CATEGORY_LABEL: Record<MemoryCategory, string> = {
+  preference: '偏好',
+  fact: '事实',
+  instruction: '指令'
+}
+let memoryCache: MemoryItem[] = []
+let memoryCacheReady = false
+let memoryBaseline = new Set<string>()
+let memoryToastTimer: number | undefined
+let memoryToastSwapTimer: number | undefined
+
+function memoryCategoryLabel(category: MemoryCategory) {
+  return MEMORY_CATEGORY_LABEL[category] || '记忆'
+}
+
+async function loadMemoryCache() {
+  try {
+    const res = await listMemoryItems()
+    memoryCache = res.data || []
+    memoryCacheReady = true
+  } catch {
+    memoryCacheReady = false
+  }
+}
+
+/** run/start 后对比基线，找出本轮被后台自动提取的新记忆 */
+async function detectCapturedMemories() {
+  const baseline = memoryBaseline
+  const wasReady = memoryCacheReady
+  try {
+    const res = await listMemoryItems()
+    const items = res.data || []
+    memoryCache = items
+    memoryCacheReady = true
+    if (!wasReady) return
+    const sessionId = currentSessionId.value
+    const fresh = items.filter(
+      (item) =>
+        !baseline.has(item.id) &&
+        item.source === 'auto' &&
+        (!item.session_id || item.session_id === sessionId)
+    )
+    if (fresh.length) queueMemoryToasts(fresh)
+  } catch {
+    /* 记忆是增强能力，失败不打断对话 */
+  }
+}
+
+function queueMemoryToasts(items: MemoryItem[]) {
+  items.forEach((item) =>
+    memoryToastQueue.value.push({ content: item.content, category: item.category })
+  )
+  if (!memoryToast.value) showNextMemoryToast()
+}
+
+function showNextMemoryToast() {
+  if (memoryToast.value || !memoryToastQueue.value.length) return
+  memoryToast.value = memoryToastQueue.value.shift()!
+  window.clearTimeout(memoryToastTimer)
+  memoryToastTimer = window.setTimeout(() => {
+    memoryToast.value = null
+    // 等淡出动画结束再展示下一条
+    memoryToastSwapTimer = window.setTimeout(showNextMemoryToast, 280)
+  }, 3000)
+}
+
+function ignoreMemory(item: MemoryItem) {
+  if (!ignoredMemoryIds.value.includes(item.id)) {
+    ignoredMemoryIds.value = [...ignoredMemoryIds.value, item.id]
+  }
+  ElMessage.success({ message: '本次对话已忽略该记忆', duration: 1400 })
+}
+
+function openMemoryCenter() {
+  memoryDrawer.value = false
+  router.push('/memory-center')
+}
+
+async function deleteMemory(item: MemoryItem) {
+  try {
+    await deleteMemoryItem(item.id)
+    injectedMemories.value = injectedMemories.value.filter((row) => row.id !== item.id)
+    memoryCache = memoryCache.filter((row) => row.id !== item.id)
+    ElMessage.success('记忆已删除')
+  } catch {
+    ElMessage.error('删除失败，请稍后重试')
+  }
+}
+
+function onMemoryCreated(item: MemoryItem) {
+  memoryCache = [item, ...memoryCache.filter((row) => row.id !== item.id)]
+  memoryCacheReady = true
+  // 手动添加后立即展示在角标/抽屉中，形成“已记住”的即时反馈
+  if (!injectedMemories.value.some((row) => row.id === item.id)) {
+    injectedMemories.value = [item, ...injectedMemories.value]
+  }
+  ignoredMemoryIds.value = ignoredMemoryIds.value.filter((id) => id !== item.id)
+}
 // 团队面板「在团队协作中查看」：跳转看板并定位到当前团队
 function openTeamBoard(teamId: string) {
   if (!teamId) return
@@ -245,7 +487,10 @@ function onAskDone(_askId: string, answer: string) {
 const chatMode = ref<Preset['mode']>(
   (localStorage.getItem('chat.mode') as Preset['mode']) || 'standard'
 )
-const filteredPresets = computed(() => presets.value)
+// 工坊/智能体生成的预设在对话下拉框中隐藏，只保留平台默认与手动创建的预设
+const filteredPresets = computed(() =>
+  presets.value.filter((item) => item.origin !== 'studio')
+)
 const currentPreset = computed(
   () => presets.value.find((x) => x.id === selectedPresetId.value) ?? null
 )
@@ -266,7 +511,7 @@ const modelSelectorTitle = computed(() => {
 const currentSession = computed(() => sessions.value.find((x) => x.id === currentSessionId.value))
 // 全局默认预设（后端激活项，通常是「标准模式」）：新会话固定使用，不继承上次选择
 const defaultPresetId = computed(
-  () => presets.value.find((x) => x.is_active)?.id ?? presets.value[0]?.id ?? null
+  () => filteredPresets.value.find((x) => x.is_active)?.id ?? filteredPresets.value[0]?.id ?? null
 )
 
 // 顶部两个选择：直接作用于当前会话（字符串 ID，切勿用 Number 转换）
@@ -281,6 +526,7 @@ const LAST_SESSION_KEY = 'chat.session_id'
 
 onMounted(async () => {
   void loadAgentPermission()
+  void loadMemoryCache()
   await Promise.all([refreshSessions(), loadConfigs()])
   // 优先打开「会话历史」页指定的会话，其次恢复上次打开的会话
   const wanted = typeof route.query.session === 'string' ? route.query.session : ''
@@ -331,7 +577,17 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('focus', onWindowFocus)
   window.removeEventListener('aiops:models-updated', loadConfigs)
+  window.clearTimeout(memoryToastTimer)
+  window.clearTimeout(memoryToastSwapTimer)
   closeStream()
+})
+
+// 切换会话时重置记忆角标与提示，避免把上一个会话的注入内容带过来
+watch(currentSessionId, () => {
+  injectedMemories.value = []
+  ignoredMemoryIds.value = []
+  memoryToast.value = null
+  memoryToastQueue.value = []
 })
 
 async function refreshSessions() {
@@ -345,7 +601,12 @@ async function loadConfigs() {
     presets.value = p.data
     // 本地缓存的 Preset 可能已在「Agent 预设」页被删除，失效则清空后走默认项，
     // 否则新建/切换会话时后端会因 Preset 不存在而拒绝
-    if (selectedPresetId.value && !p.data.some((x) => x.id === selectedPresetId.value)) {
+    if (
+      selectedPresetId.value &&
+      !p.data.some(
+        (x) => x.id === selectedPresetId.value && x.origin !== 'studio'
+      )
+    ) {
       selectedPresetId.value = null
     }
     // 若未手动选择，则默认跟随后端激活项；无激活项时回退列表首项
@@ -358,7 +619,10 @@ async function loadConfigs() {
       persistSelection()
     }
     if (!selectedPresetId.value) {
-      selectedPresetId.value = p.data.find((x) => x.is_active)?.id ?? p.data[0]?.id ?? null
+      selectedPresetId.value =
+        filteredPresets.value.find((x) => x.is_active)?.id ??
+        filteredPresets.value[0]?.id ??
+        null
     }
   } catch {
     // 配置接口不可用时静默（错误提示由拦截器统一处理）
@@ -533,6 +797,11 @@ const lastSend = ref<{ sessionId: string; payload: SendPayload } | null>(null)
 // 输入框：点击建议卡片时同步 Chat/Agent 模式
 const chatInputRef = ref<InstanceType<typeof ChatInput> | null>(null)
 
+// 推荐问题点击后直接发送（无需再手动点发送）
+function onSuggestSelect(question: string) {
+  chatInputRef.value?.sendText(question)
+}
+
 // 繁忙时发送的消息进入队列，当前 run 结束后自动依次发送（队列在 store 中，切页不丢）
 const currentQueue = computed(() =>
   sendQueue.value.filter((q) => q.sessionId === currentSessionId.value)
@@ -652,6 +921,10 @@ async function doSend(payload: SendPayload): Promise<boolean> {
       lastSend.value = { sessionId, payload }
     }
 
+    // 记录发送前的记忆基线，run/start 后据此识别本轮自动提取的新记忆
+    if (!memoryCacheReady) await loadMemoryCache()
+    memoryBaseline = new Set(memoryCache.map((item) => item.id))
+
     const run = await createRun(sessionId, payload)
     setSessionRun(sessionId, run.data.run_id)
     void chat.refreshRunning()
@@ -762,6 +1035,15 @@ function handleStreamEvent(event: StreamEvent, assistantMsg: DisplayMessage) {
       lastAutoReason.value = data.auto_reason || ''
       lastAutoChoiceTag.value = data.auto_choice || ''
     }
+    // 白盒化：保存本轮实际注入的记忆条目；忽略状态只对当前对话生效
+    if (Array.isArray(data.memory_items)) {
+      injectedMemories.value = data.memory_items as MemoryItem[]
+    }
+    memoryDebug.value =
+      data.memory_debug && typeof data.memory_debug === 'object'
+        ? (data.memory_debug as typeof memoryDebug.value)
+        : null
+    void detectCapturedMemories()
     return
   }
 
@@ -936,28 +1218,48 @@ function handleStreamEvent(event: StreamEvent, assistantMsg: DisplayMessage) {
   } else if (type === 'tool/call' || type === 'tool/result') {
     // ask_user 的调用过程由提问卡片承载，不再单独显示工具卡片
     if (extractToolName(payload) === 'ask_user') return
-    // 工具调用卡片：call 建卡（执行中），result 回填状态与结果摘要
+    // 工具调用卡片：call 建卡（执行中），result 回填状态、参数与完整结果
     const label = prettyToolName(extractToolName(payload))
+    const callId = extractToolCallId(payload)
     if (type === 'tool/call') {
-      assistantMsg.content_blocks.push({ type: 'tool_call', name: label, status: 'running' })
+      assistantMsg.content_blocks.push({
+        type: 'tool_call',
+        name: label,
+        tool_name: extractToolName(payload),
+        call_id: callId,
+        arguments: extractToolArguments(payload),
+        status: 'running'
+      })
     } else {
-      const content = typeof payload === 'string' ? payload : payload?.content ?? ''
       const isError = Boolean(
         typeof payload === 'object' && payload !== null && payload.is_error
       )
-      const result = summarizeToolResult(content)
-      const running = [...assistantMsg.content_blocks]
-        .reverse()
-        .find((b) => b.type === 'tool_call' && b.name === label && b.status === 'running')
+      const result = extractToolResult(payload)
+      const blocks = assistantMsg.content_blocks
+      // 优先按 call_id 配对，兼容仅回传工具名的运行端
+      const running =
+        (callId
+          ? [...blocks]
+              .reverse()
+              .find((b) => b.type === 'tool_call' && b.call_id === callId)
+          : undefined) ??
+        [...blocks]
+          .reverse()
+          .find((b) => b.type === 'tool_call' && b.name === label && b.status === 'running')
       if (running) {
         running.status = isError ? 'error' : 'success'
         running.result = result
+        running.is_error = isError
+        if (callId) running.call_id = callId
       } else {
         assistantMsg.content_blocks.push({
           type: 'tool_call',
           name: label,
+          tool_name: extractToolName(payload),
+          call_id: callId,
           status: isError ? 'error' : 'success',
-          result
+          result,
+          is_error: isError
         })
       }
     }
@@ -1031,9 +1333,28 @@ function prettyToolName(raw: string): string {
   return m ? `${m[1]} · ${m[2]}` : raw
 }
 
-function summarizeToolResult(content: unknown): string {
-  const text = typeof content === 'string' ? content : JSON.stringify(content ?? '')
-  return text.length > 400 ? `${text.slice(0, 400)}…` : text
+// tool/call 的参数：不同运行端字段名不同，统一收敛到 arguments
+function extractToolArguments(payload: any): unknown {
+  if (!payload || typeof payload !== 'object') return undefined
+  return payload.arguments ?? payload.args ?? payload.input ?? payload.params ?? undefined
+}
+
+function extractToolCallId(payload: any): string {
+  if (!payload || typeof payload !== 'object') return ''
+  return String(payload.call_id ?? payload.callId ?? payload.id ?? '')
+}
+
+// tool/result 的完整返回内容：保留全文，由消息卡片折叠展示，避免长 JSON 挤占对话区
+function extractToolResult(payload: any): string {
+  if (payload == null) return ''
+  if (typeof payload === 'string') return payload
+  const content = payload.content ?? payload.result ?? payload.output ?? ''
+  if (typeof content === 'string') return content
+  try {
+    return JSON.stringify(content)
+  } catch {
+    return String(content)
+  }
 }
 
 function formatTime(iso?: string): string {
@@ -1131,28 +1452,35 @@ async function refreshMessagesQuiet(sessionId: string) {
   display: flex;
   gap: 16px;
   height: 100%;
-  padding: 16px;
+  padding: 12px;
   overflow: hidden;
   box-sizing: border-box;
-  background: linear-gradient(135deg, #f8fafc 0%, #f0f9ff 50%, #faf5ff 100%);
+  background:
+    radial-gradient(ellipse at 82% 0%, rgb(224 236 255 / 70%) 0%, transparent 44%),
+    linear-gradient(135deg, #f6f9fd 0%, #eef5ff 50%, #f7f4ff 100%);
 }
 
 .chat-main {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow: hidden;
-  background: rgb(255 255 255 / 88%);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgb(148 163 184 / 15%);
-  border-radius: 16px;
-  box-shadow: 0 4px 24px rgb(15 23 42 / 5%);
+  background:
+    radial-gradient(ellipse at 88% 0%, rgb(237 243 255 / 90%) 0%, transparent 42%),
+    #f8fafe;
+  border: 1px solid rgb(148 163 184 / 14%);
+  border-radius: 18px;
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 3%),
+    0 18px 46px -24px rgb(30 64 175 / 16%);
 }
 
 /* ---------- 排队中的消息 ---------- */
 .queue-strip {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
@@ -1201,19 +1529,25 @@ async function refreshMessagesQuiet(sessionId: string) {
 
 .chat-header {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px 16px;
-  padding: 12px 20px;
-  background: rgb(255 255 255 / 60%);
-  border-bottom: 1px solid rgb(148 163 184 / 15%);
+  gap: 10px 16px;
+  padding: 11px 16px;
+  margin: 14px 16px 0;
+  background: rgb(255 255 255 / 92%);
+  border: 1px solid #e8eef9;
+  border-radius: 14px;
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 3%),
+    0 8px 24px -18px rgb(45 83 150 / 30%);
 }
 
 .chat-header-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
 }
 
@@ -1222,12 +1556,12 @@ async function refreshMessagesQuiet(sessionId: string) {
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   color: #fff;
-  background: linear-gradient(135deg, #0ea5e9 0%, #0284c7 100%);
-  border-radius: 10px;
-  box-shadow: 0 4px 12px rgb(14 165 233 / 25%);
+  background: linear-gradient(140deg, #31b9e9 0%, #3879f6 100%);
+  border-radius: 12px;
+  box-shadow: 0 5px 12px rgb(57 132 246 / 22%);
 
   svg {
     width: 20px;
@@ -1244,69 +1578,61 @@ async function refreshMessagesQuiet(sessionId: string) {
 
 .chat-title {
   overflow: hidden;
-  font-size: 14px;
-  font-weight: 600;
-  color: #0f172a;
+  max-width: 400px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: #172b4d;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .chat-subtitle {
-  font-size: 11.5px;
-  color: #94a3b8;
+  font-size: 11px;
+  color: #8190aa;
 }
 
 .chat-header-right {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
-// 工作区 / 预设 / 模型统一收进浅色工具条，视觉上成为一个整体
+// 工作区 / 预设 / 模型：独立白色胶囊按钮，悬停浮出蓝紫描边
 .header-tools {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  // 与右侧边缘留出一点呼吸空间，整体略微左移
-  margin-right: 16px;
-  padding: 3px 5px;
-  background: linear-gradient(180deg, #fff 0%, #f8fafc 100%);
-  border: 1px solid rgb(148 163 184 / 18%);
-  border-radius: 12px;
-  box-shadow: 0 1px 2px rgb(15 23 42 / 4%), 0 8px 20px -16px rgb(15 23 42 / 24%);
+  gap: 6px;
 }
 
 .header-divider {
-  width: 1px;
-  height: 16px;
-  margin: 0 1px;
-  background: rgb(148 163 184 / 28%);
+  display: none;
 }
 
-// 工作区触发器：与两个下拉同高的幽灵按钮，悬停才浮出底色
+// 工作区触发器：与两个下拉同高的白色胶囊按钮
 .header-tools :deep(.ws-trigger) {
-  height: 28px;
-  max-width: 150px;
-  padding: 0 8px;
-  font-size: 12.5px;
+  height: 32px;
+  max-width: 160px;
+  padding: 0 11px;
+  font-size: 12px;
   font-weight: 500;
-  color: #334155;
-  background: transparent;
-  border: 0;
-  border-radius: 8px;
-  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+  color: #647493;
+  background: #fff;
+  border: 1px solid #e6ecf6;
+  border-radius: 9px;
+  transition: color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
 
   &:hover {
-    color: #4f46e5;
-    background: #fff;
-    box-shadow: 0 0 0 1px rgb(148 163 184 / 22%) inset;
+    color: #4778f5;
+    border-color: rgb(71 120 245 / 34%);
+    box-shadow: 0 2px 8px rgb(71 120 245 / 10%);
   }
 
   &.bound {
-    color: #4f46e5;
-    background: rgb(91 76 240 / 8%);
+    color: #6554d9;
+    background: #f6f3ff;
+    border-color: #e4ddff;
   }
 
   .ws-icon {
@@ -1314,24 +1640,24 @@ async function refreshMessagesQuiet(sessionId: string) {
   }
 }
 
-// 顶部下拉：白色胶囊选择器，图标带浅色圆底，悬停/聚焦浮出描边
+// 顶部下拉：白色胶囊选择器，图标带浅色圆底
 :deep(.header-select .el-select__wrapper) {
-  min-height: 30px;
-  padding: 3px 10px 3px 3px;
+  min-height: 32px;
+  padding: 3px 10px 3px 4px;
   background: #fff;
-  border-radius: 999px;
-  box-shadow: 0 0 0 1px rgb(148 163 184 / 22%) inset, 0 1px 2px rgb(15 23 42 / 4%);
+  border-radius: 9px;
+  box-shadow: 0 0 0 1px #e6ecf6 inset, 0 1px 2px rgb(15 23 42 / 3%);
   transition: box-shadow 0.16s ease, background 0.16s ease;
 }
 
 :deep(.header-select .el-select__wrapper:hover) {
   background: #fff;
-  box-shadow: 0 0 0 1px rgb(91 76 240 / 30%) inset, 0 2px 6px rgb(15 23 42 / 6%);
+  box-shadow: 0 0 0 1px rgb(71 120 245 / 34%) inset, 0 2px 8px rgb(71 120 245 / 8%);
 }
 
 :deep(.header-select .el-select__wrapper.is-focused) {
   background: #fff;
-  box-shadow: 0 0 0 1.5px rgb(91 76 240 / 55%) inset, 0 0 0 3px rgb(91 76 240 / 10%);
+  box-shadow: 0 0 0 1.5px rgb(71 120 245 / 55%) inset, 0 0 0 3px rgb(71 120 245 / 10%);
 }
 
 :deep(.header-select .el-select__prefix) {
@@ -1339,37 +1665,37 @@ async function refreshMessagesQuiet(sessionId: string) {
 }
 
 :deep(.header-select .el-select__selected-item) {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
-  color: #1e293b;
+  color: #263b5c;
 }
 
 :deep(.header-select .el-select__placeholder) {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
-  color: #475569;
+  color: #647493;
 }
 
 :deep(.header-select .el-select__suffix) {
   margin-left: 4px;
-  color: #94a3b8;
+  color: #93a0b4;
 }
 
 .header-select-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  font-size: 13px;
-  color: #7c3aed;
-  background: rgb(124 58 237 / 10%);
-  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+  color: #7055eb;
+  background: #f2efff;
+  border-radius: 7px;
 }
 
 .model-select .header-select-icon {
-  color: #0284c7;
-  background: rgb(2 132 199 / 10%);
+  color: #3479e8;
+  background: #edf4ff;
 }
 
 // 下拉弹层挂载在 body 上，样式见文件末尾的全局样式块
@@ -1379,15 +1705,16 @@ async function refreshMessagesQuiet(sessionId: string) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 9px;
+  height: 32px;
+  padding: 0 11px;
   font-size: 12px;
   font-weight: 500;
   line-height: 18px;
-  color: #4338ca;
+  color: #6554d9;
   white-space: nowrap;
-  background: rgb(91 76 240 / 10%);
-  border: 1px solid rgb(91 76 240 / 22%);
-  border-radius: 999px;
+  background: #f4f1ff;
+  border: 1px solid #e6e0ff;
+  border-radius: 9px;
 
   .el-icon {
     font-size: 12px;
@@ -1395,7 +1722,34 @@ async function refreshMessagesQuiet(sessionId: string) {
 }
 
 .team-panel-wrap {
-  padding: 10px 20px 0;
+  flex: none;
+  padding: 10px 16px 0;
+}
+
+/* 顶部会话控制区：窄屏换行，标题优先保留 */
+@media (max-width: 1280px) {
+  .chat-title {
+    max-width: 340px;
+  }
+
+  .header-select.model-select {
+    width: 180px !important;
+  }
+}
+
+@media (max-width: 1024px) {
+  .chat-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .chat-header-right {
+    width: 100%;
+  }
+
+  .chat-title {
+    max-width: 62vw;
+  }
 }
 </style>
 
@@ -1490,6 +1844,390 @@ async function refreshMessagesQuiet(sessionId: string) {
 
   .el-select-dropdown__item.is-selected .header-opt-name {
     color: #5b4cf0;
+  }
+}
+
+/* ---------- 记忆角标 ---------- */
+.memory-badge {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 6px;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  margin-left: 2px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #64748b;
+  cursor: pointer;
+  background: rgb(148 163 184 / 9%);
+  border: 1px solid rgb(148 163 184 / 18%);
+  border-radius: 999px;
+  transition: color 0.18s ease, background 0.18s ease, border-color 0.18s ease,
+    box-shadow 0.18s ease;
+
+  &:hover {
+    color: #4338ca;
+    background: rgb(99 102 241 / 10%);
+    border-color: rgb(99 102 241 / 26%);
+    box-shadow: 0 4px 12px rgb(99 102 241 / 12%);
+  }
+
+  &.active {
+    color: #4338ca;
+    background: linear-gradient(135deg, rgb(99 102 241 / 12%), rgb(168 85 247 / 10%));
+    border-color: rgb(99 102 241 / 24%);
+  }
+
+  .memory-badge-icon {
+    font-size: 13px;
+    line-height: 1;
+  }
+}
+
+/* ---------- 无感记忆提示 ---------- */
+.memory-toast {
+  position: absolute;
+  bottom: 154px;
+  left: 50%;
+  z-index: 40;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  max-width: min(680px, calc(100% - 48px));
+  padding: 8px 12px 8px 11px;
+  font-size: 12px;
+  background: rgb(255 255 255 / 94%);
+  border: 1px solid rgb(99 102 241 / 18%);
+  border-radius: 999px;
+  box-shadow:
+    0 12px 34px rgb(79 70 229 / 14%),
+    inset 0 1px 0 rgb(255 255 255 / 70%);
+  backdrop-filter: blur(10px);
+  transform: translateX(-50%);
+}
+
+.memory-toast-glow {
+  flex-shrink: 0;
+  font-size: 14px;
+  animation: memory-glow 2.2s ease-in-out infinite;
+}
+
+.memory-toast-text {
+  overflow: hidden;
+  color: #64748b;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  strong {
+    font-weight: 600;
+    color: #1e293b;
+  }
+}
+
+.memory-toast-chip {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #6d28d9;
+  background: rgb(124 58 237 / 10%);
+  border-radius: 999px;
+}
+
+.memory-toast-enter-active,
+.memory-toast-leave-active {
+  transition: opacity 0.28s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.memory-toast-enter-from,
+.memory-toast-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 10px) scale(0.96);
+}
+
+@keyframes memory-glow {
+  0%,
+  100% {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+}
+
+/* ---------- 记忆抽屉 ---------- */
+.memory-drawer.el-drawer {
+  border-radius: 20px 0 0 20px;
+  box-shadow: -18px 0 48px rgb(15 23 42 / 16%);
+
+  .el-drawer__body {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    padding: 0;
+    overflow: hidden;
+  }
+}
+
+.memory-drawer-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: linear-gradient(180deg, #fbfcfe 0%, #f7f9fc 100%);
+}
+
+.memory-drawer-head {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 20px 20px 16px;
+  background: rgb(255 255 255 / 70%);
+  border-bottom: 1px solid rgb(148 163 184 / 14%);
+}
+
+.memory-drawer-orb {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  font-size: 20px;
+  background: linear-gradient(135deg, rgb(99 102 241 / 16%), rgb(168 85 247 / 12%));
+  border-radius: 14px;
+}
+
+.memory-drawer-title {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+
+  strong {
+    font-size: 15px;
+    font-weight: 700;
+    color: #1e293b;
+  }
+
+  small {
+    font-size: 11px;
+    color: #94a3b8;
+  }
+}
+
+.memory-drawer-close {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  color: #94a3b8;
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  transition: all 0.16s ease;
+
+  &:hover {
+    color: #475569;
+    background: rgb(148 163 184 / 12%);
+  }
+}
+
+.memory-drawer-body {
+  flex: 1;
+  padding: 16px 16px 8px;
+  overflow-y: auto;
+}
+
+.memory-drawer-list {
+  position: relative;
+}
+
+.memory-drawer-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  padding: 60px 24px;
+  text-align: center;
+
+  .memory-empty-orb {
+    display: grid;
+    place-items: center;
+    width: 54px;
+    height: 54px;
+    margin-bottom: 4px;
+    font-size: 25px;
+    background: linear-gradient(135deg, rgb(99 102 241 / 12%), rgb(168 85 247 / 10%));
+    border-radius: 18px;
+  }
+
+  strong {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #475569;
+  }
+
+  p {
+    max-width: 260px;
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.65;
+    color: #94a3b8;
+  }
+}
+
+.memory-drawer-item {
+  padding: 13px 14px;
+  margin-bottom: 10px;
+  background: #fff;
+  border: 1px solid rgb(148 163 184 / 15%);
+  border-radius: 14px;
+  box-shadow: 0 4px 14px rgb(15 23 42 / 4%);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+
+  &:hover {
+    border-color: rgb(99 102 241 / 24%);
+    box-shadow: 0 8px 22px rgb(79 70 229 / 8%);
+    transform: translateY(-1px);
+  }
+}
+
+.memory-item-top {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.memory-cat {
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #4338ca;
+  background: rgb(99 102 241 / 10%);
+  border-radius: 999px;
+}
+
+.cat-preference .memory-cat {
+  color: #7c3aed;
+  background: rgb(124 58 237 / 10%);
+}
+
+.cat-instruction .memory-cat {
+  color: #b45309;
+  background: rgb(245 158 11 / 12%);
+}
+
+.memory-source {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.memory-score {
+  margin-left: auto;
+  font-size: 10px;
+  color: #6366f1;
+}
+
+.memory-content {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: #334155;
+  word-break: break-word;
+}
+
+.memory-item-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 10px;
+
+  button {
+    display: inline-flex;
+    gap: 3px;
+    align-items: center;
+    height: 24px;
+    padding: 0 9px;
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: #64748b;
+    cursor: pointer;
+    background: transparent;
+    border: 1px solid rgb(148 163 184 / 20%);
+    border-radius: 7px;
+    transition: all 0.16s ease;
+
+    &:hover {
+      color: #4338ca;
+      background: rgb(99 102 241 / 7%);
+      border-color: rgb(99 102 241 / 22%);
+    }
+
+    &.danger:hover {
+      color: #dc2626;
+      background: rgb(239 68 68 / 7%);
+      border-color: rgb(239 68 68 / 22%);
+    }
+  }
+}
+
+.memory-drawer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 20px 16px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: #94a3b8;
+  border-top: 1px solid rgb(148 163 184 / 14%);
+}
+
+.memory-center-link {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  font-size: 11px;
+  color: #6366f1;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+.memory-row-enter-active,
+.memory-row-leave-active {
+  transition: opacity 0.24s ease, transform 0.24s ease;
+}
+
+.memory-row-enter-from,
+.memory-row-leave-to {
+  opacity: 0;
+  transform: translateX(12px);
+}
+
+.memory-row-leave-active {
+  position: absolute;
+  width: calc(100% - 32px);
+}
+
+@media (max-width: 960px) {
+  .memory-badge .memory-badge-text {
+    display: none;
+  }
+
+  .memory-badge {
+    padding: 0 8px;
   }
 }
 </style>

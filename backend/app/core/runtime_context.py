@@ -4,7 +4,7 @@ from __future__ import annotations
 from sqlalchemy.orm import Session
 
 from ..models import ChatSession, ModelConfig, Preset
-from . import memory_service, model_router
+from . import memory_service, model_router, session_context
 from .dsh_runtime import ModelParams, RuntimeContext
 from .mcp_registry import allowed_mcp_servers, load_patches_for_preset
 from .plugins import (
@@ -48,15 +48,30 @@ def build_runtime_context(
     text: str = "",
     has_images: bool = False,
     has_team: bool = False,
+    team_id: str | None = None,
 ) -> RuntimeContext:
     """按会话绑定的模型配置/Preset（缺省回退到全局激活项）构建运行时上下文。
 
     当 session.model_config_id == "__auto__" 时，调用模型调度器根据输入特征选择。
+    team_id 必须在本函数内确定后再做记忆检索，否则团队共享记忆会因时序问题漏检。
     """
     auto_routed = False
     auto_choice: str | None = None
     auto_reason: str | None = None
-    if session.model_config_id == model_router.AUTO_MODEL_ID:
+
+    preset = db.get(Preset, session.preset_id) if session.preset_id else None
+    if preset is None:
+        preset = db.query(Preset).filter(Preset.is_active.is_(True)).first()
+
+    # 智能体（预设）绑定的模型优先级最高，保证发布出去的 API / Widget 始终用同一模型
+    preset_model = (
+        db.get(ModelConfig, preset.model_config_id)
+        if preset is not None and preset.model_config_id
+        else None
+    )
+    if preset_model is not None:
+        model_cfg = preset_model
+    elif session.model_config_id == model_router.AUTO_MODEL_ID:
         r = model_router.route(db, text, has_images=has_images, has_team=has_team)
         model_cfg = r.model
         auto_choice = r.choice
@@ -66,10 +81,6 @@ def build_runtime_context(
         model_cfg = db.get(ModelConfig, session.model_config_id) if session.model_config_id else None
         if model_cfg is None:
             model_cfg = db.query(ModelConfig).filter(ModelConfig.is_active.is_(True)).first()
-
-    preset = db.get(Preset, session.preset_id) if session.preset_id else None
-    if preset is None:
-        preset = db.query(Preset).filter(Preset.is_active.is_(True)).first()
 
     params = ModelParams()
     if model_cfg is not None:
@@ -101,6 +112,12 @@ def build_runtime_context(
         citation_enabled=preset.citation_enabled if preset else True,
         deepseek_search_key=resolve_deepseek_search_key(db, params),
     )
+    # 记忆作用域与提取模型：Agent 专属记忆按 Preset 隔离；提取任务复用当前运行模型。
+    # team_id 必须在这里赋值，供下方记忆检索使用（公开智能体/无归属任务没有个人记忆）。
+    ctx.agent_id = preset.id if preset else None
+    ctx.team_id = team_id
+    ctx.user_id = session.user_id or ""
+    ctx.model_config_id = model_cfg.id if model_cfg is not None else ""
     # 绑定了知识库时，明确告知模型检索范围；来源标注要求仅在预设开启「输出来源引用」时注入
     if ctx.kb_dataset_id:
         scope_name = ctx.kb_dataset_name or ctx.kb_dataset_id
@@ -126,12 +143,74 @@ def build_runtime_context(
     ctx.auto_choice = auto_choice
     ctx.auto_reason = auto_reason
 
-    # 长期记忆注入：仅当平台开启记忆、且会话归属用户有相关记忆时拼接提示词
-    memory_block, memory_count = memory_service.build_prompt_block(
-        db, session.user_id or "", text
-    )
-    if memory_block:
-        base = (ctx.system_prompt or "").rstrip()
-        ctx.system_prompt = f"{base}\n\n{memory_block}".strip()
-    ctx.memory_injected = memory_count
+    # 全局上下文复用：历史对话 + 可复用的历史任务产物（所有模式统一生效）。
+    # 按会话 id 隔离；读取失败时降级为空上下文，不影响本轮对话。
+    reuse = session_context.build_reuse_context(db, session.id, text)
+    ctx.history = reuse.history
+    ctx.artifact_prompt = reuse.artifacts_text
+    ctx.reuse_tool_results = reuse.allow_reuse
+    # 结构化任务上下文：与长期记忆分离，只描述本会话最近一次任务
+    ctx.task_prompt = reuse.task_text
+    ctx.followup_intent = reuse.intent
+    ctx.needs_clarify = reuse.needs_clarify
+    ctx.task_step_count = len(reuse.task.steps) if reuse.task else 0
+    ctx.artifact_count = len(reuse.artifacts)
+
+    # 长期记忆注入：混合检索 + Token 预算 + 作用域过滤；任何失败自动降级为空。
+    # 放在历史上下文之后，便于排除「本轮对话里已经出现」的内容，避免重复注入。
+    # 仅真实用户主体可检索个人记忆：公开智能体（published:*）与无归属任务不注入，
+    # 防止不同外部访客/不同租户之间通过同一命名空间共享记忆。
+    if not memory_service.is_memory_principal(ctx.user_id):
+        ctx.memory_injected = 0
+        ctx.memory_items = ()
+        ctx.memory_debug = {}
+        return ctx
+    try:
+        recent_texts = [
+            str(row.get("content") or "")
+            for row in (reuse.history or [])[-4:]
+            if isinstance(row, dict)
+        ]
+        memory_block, memory_count, memory_items, memory_debug = (
+            memory_service.build_prompt_block_v2(
+                db,
+                ctx.user_id,
+                text,
+                session_id=session.id,
+                agent_id=ctx.agent_id,
+                team_id=ctx.team_id,
+                recent_texts=recent_texts,
+            )
+        )
+        if memory_block:
+            base = (ctx.system_prompt or "").rstrip()
+            ctx.system_prompt = f"{base}\n\n{memory_block}".strip()
+        ctx.memory_injected = memory_count
+        ctx.memory_debug = memory_debug
+        # 白盒化：把本轮实际注入的记忆条目回传给前端（角标 / 抽屉展示）
+        ctx.memory_items = tuple(
+            {
+                "id": item.id,
+                "content": item.content,
+                "category": item.category,
+                "memory_type": item.memory_type,
+                "source": item.source,
+                "score": next(
+                    (
+                        str(row.get("score", ""))
+                        for row in memory_debug.get("items", [])
+                        if row.get("id") == item.id
+                    ),
+                    "",
+                ),
+            }
+            for item in memory_items
+        )
+    except Exception:  # noqa: BLE001 - 记忆是增强能力，失败不影响正常对话
+        import logging
+
+        logging.getLogger(__name__).exception("[memory] 记忆检索/注入失败，已降级为空")
+        ctx.memory_injected = 0
+        ctx.memory_items = ()
+        ctx.memory_debug = {}
     return ctx

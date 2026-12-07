@@ -317,6 +317,22 @@ def test_malformed_tool_arguments_are_not_refed_to_model(monkeypatch):
         read_file("unit-agent-bad-args", "demo/bad.txt")
 
 
+def test_public_download_url_carries_agent_token():
+    from app.core import workspace_tools
+
+    workspace_tools.set_public_download("agent_demo", "wxk_demo")
+    try:
+        url = workspace_tools.download_url("sess1", "reports/值班 交接.docx")
+    finally:
+        workspace_tools.clear_public_download()
+    assert url.startswith("/api/public/agents/agent_demo/workspace/sess1/download?")
+    assert "token=wxk_demo" in url
+    assert "reports/%E5%80%BC%E7%8F%AD%20%E4%BA%A4%E6%8E%A5.docx" in url
+    assert workspace_tools.download_url("sess2", "a.txt").startswith(
+        "/api/workspace/sessions/sess2/download"
+    )
+
+
 def test_agent_readonly_reports_no_permission(monkeypatch):
     from app.core.local_runtime import LocalHarnessRuntime
 

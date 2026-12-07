@@ -13,9 +13,11 @@ from ._platform_shared import (
     PLUGIN_CORE,
     SessionLocal,
     _blocks_text,
+    _is_admin,
     _iso,
     _limit,
     _params,
+    _requester,
 )
 
 
@@ -36,7 +38,7 @@ def platform_info(_args: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "name": "Weftrix",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "tagline": "让智能，触手可及",
         "dsh_runtime_mode": settings.dsh_runtime_mode,
         "dsh_sdk_available": DshRuntime.sdk_available(),
@@ -111,13 +113,12 @@ def list_sessions(args: dict[str, Any]) -> list[dict[str, Any]]:
     """最近会话列表（id、标题、创建时间）。"""
     from ....models import ChatSession
 
+    requester = _requester(args)
     with SessionLocal() as db:
-        rows = (
-            db.query(ChatSession)
-            .order_by(ChatSession.created_at.desc())
-            .limit(_limit(args))
-            .all()
-        )
+        query = db.query(ChatSession)
+        if not _is_admin(requester):
+            query = query.filter(ChatSession.user_id == requester)
+        rows = query.order_by(ChatSession.created_at.desc()).limit(_limit(args)).all()
         return [
             {"id": s.id, "title": s.title, "created_at": _iso(s.created_at)} for s in rows
         ]
@@ -141,14 +142,22 @@ def list_sessions(args: dict[str, Any]) -> list[dict[str, Any]]:
 )
 def search_messages(args: dict[str, Any]) -> list[dict[str, Any]]:
     """按关键词检索历史消息文本，返回命中片段。"""
-    from ....models import Message
+    from ....models import ChatSession, Message
 
     query = str(args.get("query") or "").strip()
     if not query:
         raise ValueError("search_messages 需要 query 参数")
+    requester = _requester(args)
     limit = _limit(args, default=5, maximum=20)
     with SessionLocal() as db:
-        rows = db.query(Message).order_by(Message.created_at.desc()).limit(200).all()
+        messages = db.query(Message)
+        if not _is_admin(requester):
+            messages = messages.filter(
+                Message.session_id.in_(
+                    db.query(ChatSession.id).filter(ChatSession.user_id == requester)
+                )
+            )
+        rows = messages.order_by(Message.created_at.desc()).limit(200).all()
         hits: list[dict[str, Any]] = []
         for message in rows:
             text = " ".join(
@@ -196,10 +205,13 @@ def get_session_messages(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("缺少参数 session_id")
     role = str(args.get("role") or "").strip()
     limit = _limit(args, 20, 100)
+    requester = _requester(args)
     with SessionLocal() as db:
         session = db.get(ChatSession, session_id)
         if session is None:
             raise ValueError(f"会话不存在: {session_id}")
+        if session.user_id != requester and not _is_admin(requester):
+            raise ValueError("无权访问该会话")
         query = db.query(Message).filter(Message.session_id == session_id)
         if role:
             query = query.filter(Message.role == role)
@@ -242,14 +254,20 @@ def get_session_messages(args: dict[str, Any]) -> dict[str, Any]:
 )
 def list_traces(args: dict[str, Any]) -> dict[str, Any]:
     """列出会话的运行轨迹事件（可按 event_type 过滤）。"""
-    from ....models import TraceEvent
+    from ....models import ChatSession, TraceEvent
 
     session_id = str(args.get("session_id") or "").strip()
     if not session_id:
         raise ValueError("缺少参数 session_id")
     event_type = str(args.get("event_type") or "").strip()
     limit = _limit(args, 50, 200)
+    requester = _requester(args)
     with SessionLocal() as db:
+        session = db.get(ChatSession, session_id)
+        if session is None:
+            raise ValueError(f"会话不存在: {session_id}")
+        if session.user_id != requester and not _is_admin(requester):
+            raise ValueError("无权访问该会话轨迹")
         query = db.query(TraceEvent).filter(TraceEvent.session_id == session_id)
         if event_type:
             query = query.filter(TraceEvent.event_type == event_type)

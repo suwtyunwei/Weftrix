@@ -104,12 +104,17 @@ def write_manifest(context: Any, session_id: str) -> Path:
     manifest = {
         "session_id": session_id,
         "access_mode": getattr(context, "access_mode", "workspace") or "workspace",
+        "user_id": getattr(context, "user_id", "") or "",
+        "public_agent_id": getattr(context, "public_agent_id", None),
+        "public_agent_token": getattr(context, "public_agent_token", "") or "",
         "workspace_dir": getattr(context, "workspace_dir", None),
         "kb_dataset_id": getattr(context, "kb_dataset_id", None),
         "kb_dataset_name": getattr(context, "kb_dataset_name", None),
         "platform_url": settings.platform_base_url,
         "bridge_token": _BRIDGE_TOKEN,
         "web_search": bool(getattr(context, "web_search", False)),
+        # 本轮是否允许复用历史查询结果（用户要求最新 / 实时数据时为 False）
+        "reuse_tool_results": bool(getattr(context, "reuse_tool_results", True)),
         "tools": tool_specs(context),
     }
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{secrets.token_hex(3)}.tmp")
@@ -185,6 +190,16 @@ async def _execute(name: str, arguments: dict[str, Any]) -> str:
     ctx = _load_manifest()
     access_mode = str(ctx.get("access_mode") or "workspace")
 
+    # 桥接子进程与父进程不在同一上下文：按清单恢复公开下载凭证
+    from . import workspace_tools
+
+    if ctx.get("public_agent_id") and ctx.get("public_agent_token"):
+        workspace_tools.set_public_download(
+            str(ctx["public_agent_id"]), str(ctx["public_agent_token"])
+        )
+    else:
+        workspace_tools.clear_public_download()
+
     if name == "ask_user":
         return await _ask_user(ctx, arguments)
 
@@ -195,7 +210,26 @@ async def _execute(name: str, arguments: dict[str, Any]) -> str:
     if name.startswith("plugin__"):
         return await _plugin_tool(name, arguments, ctx)
 
-    return await execute_builtin(
+    # 机制层去重：同一会话、相同工具、相同参数且已成功返回时直接复用，
+    # 避免 SDK 模式下模型重复调用内置查询工具（文档读取 / 平台查询等）。
+    session_id = str(ctx.get("session_id") or "")
+    reuse_ok = bool(ctx.get("reuse_tool_results", True))
+    from . import session_context
+
+    reusable = reuse_ok and session_context.reusable_tool(name)
+    if reusable:
+        from ..database import SessionLocal
+
+        cached = session_context.lookup_tool_result(
+            session_id, name, arguments, SessionLocal
+        )
+        if cached is not None:
+            return (
+                f"{cached}\n\n"
+                "（以上为本会话已完成的结果，平台已直接复用，未重复调用工具。）"
+            )
+
+    result = await execute_builtin(
         name,
         arguments,
         access_mode=access_mode,
@@ -203,6 +237,9 @@ async def _execute(name: str, arguments: dict[str, Any]) -> str:
         workspace_dir=ctx.get("workspace_dir"),
         web_search=bool(ctx.get("web_search", False)),
     )
+    if reusable:
+        session_context.record_tool_result(session_id, name, arguments, result)
+    return result
 
 
 async def _plugin_tool(name: str, arguments: dict[str, Any], ctx: dict[str, Any]) -> str:
@@ -222,6 +259,7 @@ async def _plugin_tool(name: str, arguments: dict[str, Any], ctx: dict[str, Any]
             arguments,
             kb_dataset_id=ctx.get("kb_dataset_id"),
             kb_dataset_name=ctx.get("kb_dataset_name"),
+            user_id=str(ctx.get("user_id") or ""),
         )
 
 

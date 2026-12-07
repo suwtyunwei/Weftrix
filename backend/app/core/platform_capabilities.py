@@ -62,9 +62,15 @@ def _build_capabilities() -> dict[str, dict[str, Any]]:
 CAPABILITIES: dict[str, dict[str, Any]] = _build_capabilities()
 
 
-def dispatch(name: str, args: dict[str, Any] | None) -> str:
-    """执行一个平台能力并返回文本结果（供插件工具 / MCP 工具复用）。"""
-    payload = args or {}
+def dispatch(name: str, args: dict[str, Any] | None, *, user_id: str = "") -> str:
+    """执行一个平台能力并返回文本结果（供插件工具 / MCP 工具复用）。
+
+    user_id 为调用者身份，会以内部参数 ``_user_id`` 注入，供会话/记忆类
+    能力做数据隔离；调用方未提供身份时，相关工具将拒绝返回私有数据。
+    """
+    payload = dict(args or {})
+    if user_id:
+        payload.setdefault("_user_id", user_id)
     if _compat_enabled():
         entry = CAPABILITIES.get(name)
         if entry is None:

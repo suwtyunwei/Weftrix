@@ -111,13 +111,12 @@ async def run_task(task_id: str) -> dict:
         db.add(session)
         db.flush()
         session_id = session.id
-        db.add(
-            Message(
-                session_id=session_id,
-                role="user",
-                content_blocks=[{"type": "text", "text": prompt}],
-            )
+        user_message = Message(
+            session_id=session_id,
+            role="user",
+            content_blocks=[{"type": "text", "text": prompt}],
         )
+        db.add(user_message)
         task.last_run_at = datetime.now(timezone.utc)
         task.last_status = "running"
         task.last_session_id = session_id
@@ -129,6 +128,21 @@ async def run_task(task_id: str) -> dict:
             fragment = build_skill_fragment(extra)
             if fragment:
                 context.system_prompt = f"{(context.system_prompt or '').rstrip()}{fragment}".strip()
+        # 与普通对话保持一致的异步记忆提取；任务归属到创建者，无归属任务跳过。
+        try:
+            from . import memory_extractor
+
+            memory_extractor.queue_extraction(
+                db,
+                user_id=session.user_id or "",
+                text=prompt,
+                session_id=session_id,
+                message_id=user_message.id,
+                model_config_id=context.model_config_id,
+                agent_id=context.agent_id,
+            )
+        except Exception:  # noqa: BLE001 - 记忆是增强能力，不能阻断定时任务
+            logger.exception("定时任务记忆提取投递失败，已跳过")
     except Exception as exc:  # noqa: BLE001 - 单次失败不影响调度循环
         logger.exception("scheduled task %s prepare failed", task_id)
         db.close()

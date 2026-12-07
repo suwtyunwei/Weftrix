@@ -25,9 +25,11 @@ __all__ = [
     "_WORKSPACE_BINARY_SUFFIXES",
     "_WORKSPACE_MAX_READ_BYTES",
     "_blocks_text",
+    "_is_admin",
     "_iso",
     "_limit",
     "_params",
+    "_requester",
     "_set_int",
     "_workspace_target",
 ]
@@ -80,6 +82,24 @@ def _set_int(args: dict[str, Any], key: str, default: int, low: int, high: int) 
 
 def _iso(value: Any) -> str:
     return value.isoformat() if value else ""
+
+
+def _requester(args: dict[str, Any]) -> str:
+    """从执行参数中取调用者身份；缺失时拒绝访问用户私有数据。"""
+    user_id = str(args.get("_user_id") or "").strip()
+    if not user_id:
+        raise ValueError("该工具需要登录用户身份，请通过平台对话或携带访问令牌的 MCP 调用")
+    return user_id
+
+
+def _is_admin(user_id: str) -> bool:
+    """调用者是否超级管理员（管理员可跨用户查看，普通用户只能看自己）。"""
+    if not user_id:
+        return False
+    from ...rbac import is_superuser, user_codes
+
+    with SessionLocal() as db:
+        return is_superuser(user_codes(db, user_id))
 
 
 def _workspace_target(path: str):

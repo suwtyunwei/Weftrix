@@ -49,7 +49,10 @@ export function toggleMcpServer(id: string) {
   return request.post(`/mcp/servers/${id}/toggle`)
 }
 
-export function listMcpServerTools(id: string) {
+export function listMcpServerTools(id: string, silent = false) {
   // 单台服务器的工具列表；连接失败时 error 字段带原因，HTTP 仍为 200
-  return request.get<{ tools: McpTool[]; error: string | null }>(`/mcp/servers/${id}/tools`)
+  return request.get<{ tools: McpTool[]; error: string | null }>(
+    `/mcp/servers/${id}/tools`,
+    { silent }
+  )
 }

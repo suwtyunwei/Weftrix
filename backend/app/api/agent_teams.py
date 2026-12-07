@@ -17,6 +17,7 @@ from ..core.agent_team import (
     list_team_runs,
     normalize_roles,
     plan_team,
+    preview_member_model,
     set_agent_teams_plugin_enabled,
 )
 from ..core.dsh_runtime import ModelParams
@@ -49,6 +50,11 @@ def _config_out(cfg: Any, plugin_enabled: bool = True) -> AgentTeamConfigOut:
         task_timeout_s=cfg.task_timeout_s,
         quality_gate=bool(cfg.quality_gate),
         member_model_config_id=cfg.member_model_config_id,
+        routing_strategy=getattr(cfg, "routing_strategy", "quality") or "quality",
+        failover_enabled=bool(getattr(cfg, "failover_enabled", False)),
+        failover_model_ids=list(getattr(cfg, "failover_model_ids", None) or []),
+        failover_retries=int(getattr(cfg, "failover_retries", 1) or 0),
+        failover_timeout_s=int(getattr(cfg, "failover_timeout_s", 0) or 0),
         roles=roles,
         updated_at=cfg.updated_at,
     )
@@ -74,7 +80,7 @@ def _active_model_params(db: Session) -> ModelParams:
     )
 
 
-@router.get("/config", response_model=AgentTeamConfigOut)
+@router.get("/config", response_model=AgentTeamConfigOut, summary="读取多 Agent 协作配置")
 def get_config(
     username: str = Depends(require_auth),
     db: Session = Depends(get_db),
@@ -83,7 +89,7 @@ def get_config(
     return _config_out(get_agent_team_config(db), agent_teams_plugin_enabled(db))
 
 
-@router.put("/config", response_model=AgentTeamConfigOut)
+@router.put("/config", response_model=AgentTeamConfigOut, summary="更新多 Agent 协作配置")
 def update_config(
     body: AgentTeamConfigIn,
     username: str = Depends(require_auth),
@@ -96,6 +102,29 @@ def update_config(
     """
     if body.member_model_config_id and db.get(ModelConfig, body.member_model_config_id) is None:
         raise HTTPException(status_code=400, detail="成员模型配置不存在")
+    # 备用模型必须来自模型管理列表，且不能重复
+    failover_ids: list[str] = []
+    for model_id in body.failover_model_ids:
+        model_id = (model_id or "").strip()
+        if not model_id or model_id in failover_ids:
+            continue
+        if db.get(ModelConfig, model_id) is None:
+            raise HTTPException(status_code=400, detail=f"备用模型配置不存在：{model_id}")
+        failover_ids.append(model_id)
+    # 角色独立模型必须存在，避免保存后才在运行时静默回退
+    from ..models import Preset
+
+    for role in body.roles:
+        if role.model_mode == "explicit":
+            if not role.model_config_id or db.get(ModelConfig, role.model_config_id) is None:
+                raise HTTPException(
+                    status_code=400, detail=f"角色「{role.name}」指定的模型配置不存在"
+                )
+        preset_id = (role.preset_id or "").strip()
+        if preset_id and db.get(Preset, preset_id) is None:
+            raise HTTPException(
+                status_code=400, detail=f"角色「{role.name}」绑定的 Agent Preset 不存在"
+            )
     cfg = get_agent_team_config(db)
     cfg.enabled = body.enabled
     cfg.trigger = body.trigger
@@ -106,6 +135,11 @@ def update_config(
     cfg.task_timeout_s = body.task_timeout_s
     cfg.quality_gate = body.quality_gate
     cfg.member_model_config_id = body.member_model_config_id or None
+    cfg.routing_strategy = body.routing_strategy
+    cfg.failover_enabled = body.failover_enabled
+    cfg.failover_model_ids = failover_ids
+    cfg.failover_retries = body.failover_retries
+    cfg.failover_timeout_s = body.failover_timeout_s
     cfg.roles = normalize_roles([role.model_dump() for role in body.roles])
     # 开关与插件启停同步：本页保存后插件页状态立即一致
     set_agent_teams_plugin_enabled(db, body.enabled)
@@ -114,7 +148,7 @@ def update_config(
     return _config_out(cfg, agent_teams_plugin_enabled(db))
 
 
-@router.post("/plan/preview", response_model=AgentTeamPlanOut)
+@router.post("/plan/preview", response_model=AgentTeamPlanOut, summary="预览团队任务拆解")
 async def preview_plan(
     body: AgentTeamPlanPreviewIn,
     username: str = Depends(require_auth),
@@ -130,12 +164,25 @@ async def preview_plan(
         warning = ""
     else:
         plan, warning = await plan_team(goal, cfg, _active_model_params(db))
+    members_payload = []
+    for member in plan.members:
+        resolved = preview_member_model(db, cfg, member, goal)
+        members_payload.append(
+            {
+                "name": member.name,
+                "role": member.role,
+                "description": member.description,
+                "model": resolved.get("model", ""),
+                "model_name": resolved.get("model_name", ""),
+                "model_mode": resolved.get("model_mode", "inherit"),
+                "model_reason": resolved.get("model_reason", ""),
+                # 0.1.1：成员可绑定独立 Agent 预设，预览时一并返回
+                "preset_id": member.preset_id,
+            }
+        )
     return AgentTeamPlanOut(
         team_name=plan.team_name,
-        members=[
-            {"name": member.name, "role": member.role, "description": member.description}
-            for member in plan.members
-        ],
+        members=members_payload,
         tasks=[
             {
                 "id": task.id,
@@ -151,7 +198,7 @@ async def preview_plan(
     )
 
 
-@router.get("/sessions/{session_id}/latest", response_model=AgentTeamLatestOut)
+@router.get("/sessions/{session_id}/latest", response_model=AgentTeamLatestOut, summary="读取会话最近团队快照")
 def get_latest_team(
     session_id: str,
     username: str = Depends(require_auth),
@@ -162,7 +209,7 @@ def get_latest_team(
     return AgentTeamLatestOut(team=latest_team_state(db, session_id))
 
 
-@router.get("/teams", response_model=AgentTeamListOut)
+@router.get("/teams", response_model=AgentTeamListOut, summary="团队运行列表")
 def get_teams(
     limit: int = Query(default=50, ge=1, le=200),
     username: str = Depends(require_auth),
@@ -173,7 +220,7 @@ def get_teams(
     return AgentTeamListOut(teams=teams, total=len(teams))
 
 
-@router.get("/teams/{team_id}", response_model=AgentTeamLatestOut)
+@router.get("/teams/{team_id}", response_model=AgentTeamLatestOut, summary="团队运行详情")
 def get_team(
     team_id: str,
     username: str = Depends(require_auth),
@@ -191,6 +238,7 @@ def get_team(
 @router.get(
     "/teams/{team_id}/members/{member_name}/transcript",
     response_model=AgentTeamMemberTranscriptOut,
+    summary="成员会话回放",
 )
 def get_member_transcript(
     team_id: str,
