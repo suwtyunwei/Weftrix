@@ -14,8 +14,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+# 国内构建默认走阿里云 PyPI 镜像，可 --build-arg PIP_INDEX_URL=https://pypi.org/simple 覆盖
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r requirements.txt
 
 # pip 的 deepseek-harness-runtime-bin 自带一个内置 CLI（0.2.2-rc.2）用于兜底；
 # 这里用已验证的 npm 版覆盖同名入口，保证「设置 → 平台配置 → dsh 升级」可正常在线升级。

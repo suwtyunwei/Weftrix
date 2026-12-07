@@ -1,4 +1,4 @@
-﻿<template>
+﻿﻿<template>
   <div class="page-container agent-studio">
     <section v-if="stage !== 'created'" class="studio-hero">
       <div class="hero-orb hero-orb--a" />

@@ -1204,118 +1204,6 @@ async function handleSend() {
   50% { box-shadow: 0 2px 22px rgb(220 38 38 / 60%); }
 }
 
-/* ---------------- 完全访问确认弹窗 ----------------
-   弹窗通过 Teleport 挂到 body，作用域样式无法命中，统一用唯一类名做全局样式 */
-:global(.full-access-dialog) {
-  overflow: hidden;
-  background: var(--app-surface);
-  border: 1px solid var(--app-border);
-  border-radius: 18px;
-  box-shadow: 0 24px 64px rgb(15 23 42 / 22%);
-
-  .el-dialog__header {
-    display: none;
-  }
-
-  .el-dialog__body {
-    padding: 22px 24px 20px;
-  }
-
-  .fa-hero {
-    display: flex;
-    gap: 14px;
-    align-items: flex-start;
-  }
-
-  .fa-icon {
-    display: inline-flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    width: 44px;
-    height: 44px;
-    font-size: 22px;
-    color: #f56c6c;
-    background: linear-gradient(135deg, rgb(245 108 108 / 24%), rgb(245 108 108 / 8%));
-    border-radius: 13px;
-    box-shadow: inset 0 0 0 1px rgb(245 108 108 / 26%);
-  }
-
-  .fa-copy {
-    min-width: 0;
-
-    h3 {
-      margin: 0 0 4px;
-      font-size: 16px;
-      font-weight: 650;
-      color: var(--app-text-1);
-    }
-
-    p {
-      margin: 0;
-      font-size: 12.5px;
-      line-height: 1.6;
-      color: var(--app-text-3);
-    }
-  }
-
-  .fa-risks {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-    margin: 16px 0 0;
-    list-style: none;
-    background: rgb(245 108 108 / 6%);
-    border: 1px solid rgb(245 108 108 / 16%);
-    border-radius: 12px;
-
-    li {
-      display: flex;
-      gap: 8px;
-      align-items: flex-start;
-      font-size: 12.5px;
-      line-height: 1.55;
-      color: var(--app-text-2);
-    }
-
-    .dot {
-      flex-shrink: 0;
-      width: 5px;
-      height: 5px;
-      margin-top: 7px;
-      background: #f56c6c;
-      border-radius: 50%;
-    }
-  }
-
-  .fa-note {
-    margin-top: 12px;
-    font-size: 11.5px;
-    line-height: 1.55;
-    color: var(--app-text-3);
-  }
-
-  .fa-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 10px;
-    margin-top: 20px;
-
-    .el-button {
-      padding: 9px 16px;
-      font-weight: 600;
-      border-radius: 10px;
-    }
-
-    .el-button--danger {
-      background: linear-gradient(135deg, #f56c6c, #e04848);
-      border: none;
-      box-shadow: 0 6px 16px rgb(245 108 108 / 28%);
-    }
-  }
-}
-
 /* ---------- 输入框内：🧠+ 快捷添加记忆 ---------- */
 .memory-add-btn {
   position: relative;
@@ -1478,5 +1366,120 @@ async function handleSend() {
   border: 1px solid rgb(99 102 241 / 16%);
   border-radius: 14px;
   box-shadow: 0 16px 38px rgb(15 23 42 / 14%);
+}
+</style>
+
+<style lang="scss">
+/* ---------------- 完全访问确认弹窗 ----------------
+   弹窗通过 Teleport 挂到 body，作用域样式无法命中，需非 scoped 样式块；
+   注意不要在 :global() 内写嵌套选择器，当前构建链路会丢失嵌套规则。 */
+.full-access-dialog {
+  overflow: hidden;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 18px;
+  box-shadow: 0 24px 64px rgb(15 23 42 / 22%);
+
+  .el-dialog__header {
+    display: none;
+  }
+
+  .el-dialog__body {
+    padding: 22px 24px 20px;
+  }
+
+  .fa-hero {
+    display: flex;
+    gap: 14px;
+    align-items: flex-start;
+  }
+
+  .fa-icon {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    font-size: 22px;
+    color: #f56c6c;
+    background: linear-gradient(135deg, rgb(245 108 108 / 24%), rgb(245 108 108 / 8%));
+    border-radius: 13px;
+    box-shadow: inset 0 0 0 1px rgb(245 108 108 / 26%);
+  }
+
+  .fa-copy {
+    min-width: 0;
+
+    h3 {
+      margin: 0 0 4px;
+      font-size: 16px;
+      font-weight: 650;
+      color: var(--app-text-1);
+    }
+
+    p {
+      margin: 0;
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: var(--app-text-3);
+    }
+  }
+
+  .fa-risks {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    margin: 16px 0 0;
+    list-style: none;
+    background: rgb(245 108 108 / 6%);
+    border: 1px solid rgb(245 108 108 / 16%);
+    border-radius: 12px;
+
+    li {
+      display: flex;
+      gap: 8px;
+      align-items: flex-start;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--app-text-2);
+    }
+
+    .dot {
+      flex-shrink: 0;
+      width: 5px;
+      height: 5px;
+      margin-top: 7px;
+      background: #f56c6c;
+      border-radius: 50%;
+    }
+  }
+
+  .fa-note {
+    margin-top: 12px;
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--app-text-3);
+  }
+
+  .fa-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 20px;
+
+    .el-button {
+      padding: 9px 16px;
+      font-weight: 600;
+      border-radius: 10px;
+    }
+
+    .el-button--danger {
+      background: linear-gradient(135deg, #f56c6c, #e04848);
+      border: none;
+      box-shadow: 0 6px 16px rgb(245 108 108 / 28%);
+    }
+  }
 }
 </style>
